@@ -1,243 +1,116 @@
-'use strict';
 import Settings from '../settings.js';
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
+import {checkedJSON, fetchImage, imageURL, isPublic, reportSkips, rows, snapshotVersion} from './migrate/outbound.js';
 
 export const TASK_FILES_SETTINGS = {
     '同步图片.cloudName': '',
 };
 
-const UPLOAD_URL = 'https://api.cloudinary.com/v1_1/{cloud}/image/upload';
-const PAGE_SIZE = 100;
-
-
-function encodeContext(context) {
-    let contextArray = [];
-    for (let key in context) {
-        let value = context[key];
-        if (value.length > 100) {
-            value = value.substring(0, 100);
-        }
-        key = key.replaceAll('|', '\|').replaceAll('=', '\=');
-        value = value.replaceAll('|', '\|').replaceAll('=', '\=');
-        contextArray.push(`${key}=${value}`);
-    }
-    return contextArray.join('|');
-}
-
-
 export default class Files extends Task {
-    async addFile(url, tags, meta, path) {
-        if (!url) {
-            return;
+    async extractImages() {
+        // Rebuild eligibility from current records on every run. Old files
+        // entries can refer to deleted posts, private albums or another cloud.
+        const urls = new Set();
+        const add = value => {
+            if (!value) return;
+            const url = imageURL(value);
+            if (url) urls.add(url);
+            else this.skipped++;
+        };
+        const db = this.storage;
+        const publicAlbums = new Set();
+        const version = await snapshotVersion(db, 'photo');
+        for await (const row of rows(db.album)) {
+            if (version && row.version === version && row.album?.privacy === 'public' && isPublic(row.album)) {
+                publicAlbums.add(row.id);
+                add(row.album.cover_url);
+            } else this.skipped++;
         }
-        try {
-            await this.storage.files.add({
-                url: url,
-                tags: tags,
-                meta: meta,
-                path: path,
-            });
-        } catch (e) {
-            if (e.name != 'ConstraintError') {
-                this.logger.warning(e.message);
+        for await (const row of rows(db.photo)) {
+            if (row.version === version && publicAlbums.has(row.album) && isPublic(row.photo, true)) {
+                add(row.photo.cover);
+                add(row.photo.raw);
+            } else this.skipped++;
+        }
+        for (const table of ['note', 'review', 'annotation', 'status']) {
+            const current = await snapshotVersion(db, table);
+            for await (const row of rows(db[table])) {
+                const record = row[table];
+                if (!current || row.version !== current || row.fromWeb || !isPublic(record)) {
+                    this.skipped++;
+                    continue;
+                }
+                if (table === 'status') {
+                    for (const status of [record, record.reshared_status]) {
+                        if (!status) continue;
+                        if (!isPublic(status)) {
+                            this.skipped++;
+                            continue;
+                        }
+                        for (const image of status.images || []) {
+                            if (!isPublic(image, true)) {
+                                this.skipped++;
+                                continue;
+                            }
+                            add(image.large?.url);
+                            add(image.normal?.url);
+                        }
+                    }
+                } else if (record.fulltext) {
+                    const doc = this.parseHTML(record.fulltext, 'https://www.douban.com/');
+                    for (const image of doc.querySelectorAll('img')) add(image.src);
+                }
             }
         }
+        return urls;
     }
 
-    async extractImages() {
-        let escapeFolderName = name => {
-            name = name.replaceAll('?', '？')
-                .replaceAll('&', '＆')
-                .replaceAll('#', '＃')
-                .replaceAll('\\', '＼')
-                .replaceAll('%', '％')
-                .replaceAll('<', '＜')
-                .replaceAll('>', '＞')
-                .replaceAll('/', '／');
-            return name;
-        };
+    async upload(url) {
+        const existing = await this.storage.files.get({url});
+        if (existing?.cloudName === this.cloudName && existing.save?.public_id) {
+            this.skipped++;
+            this.total--;
+            return;
+        }
 
-        await this.storage.transaction('rw', this.storage.album, this.storage.files, async () => {
-            await this.storage.album.each(async item => {
-                await this.addFile(
-                    item.album.cover_url,
-                    ['相册'],
-                    {
-                        caption: item.album.title,
-                        alt: item.album.description,
-                        from: item.album.url,
-                    },
-                    'thumbnail'
-                );
-            });
+        // Download without the user's cookies. Only the image bytes and the
+        // upload preset go to the selected cloud, never the source URL.
+        const image = await fetchImage(this, url);
+        const body = new FormData();
+        body.append('file', image, 'image.' + image.type.split('/')[1]);
+        body.append('upload_preset', 'douban');
+        const endpoint = 'https://api.cloudinary.com/v1_1/' + this.cloudName + '/image/upload';
+        const response = await this.fetch(endpoint, {
+            method: 'POST', body, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer'
         });
-        await this.storage.transaction('rw', this.storage.album, this.storage.photo, this.storage.files, async () => {
-            await this.storage.photo.each(async item => {
-                let {album} = await this.storage.album.get(item.album);
-                let meta = {
-                    caption: album.title,
-                    alt: item.photo.description,
-                    from: item.photo.url,
-                };
-                await this.addFile(
-                    item.photo.cover,
-                    ['照片'],
-                    meta,
-                    'thumbnail'
-                );
-                await this.addFile(
-                    item.photo.raw,
-                    ['照片'],
-                    meta,
-                    '相册/' + escapeFolderName(album.title)
-                );
-            });
-        });
-        await this.storage.transaction('rw', this.storage.note, this.storage.files, async () => {
-            await this.storage.note.each(async item => {
-                let images = this.parseHTML(item.note.fulltext).querySelectorAll('img');
-                for (let image of images) {
-                    await this.addFile(
-                        image.src,
-                        ['日记'],
-                        {
-                            caption: item.note.title,
-                            alt: item.note.abstract,
-                            from: item.note.url,
-                        },
-                        '日记/' + escapeFolderName(item.note.title)
-                    );
-                }
-            });
-        });
-        await this.storage.transaction('rw', this.storage.review, this.storage.files, async () => {
-            await this.storage.review.each(async item => {
-                let images = this.parseHTML(item.review.fulltext).querySelectorAll('img');
-                for (let image of images) {
-                    await this.addFile(
-                        image.src,
-                        ['评论'],
-                        {
-                            caption: item.review.title,
-                            alt: item.review.abstract,
-                            from: item.review.url,
-                        },
-                        '评论/' + escapeFolderName(item.review.title)
-                    );
-                }
-            });
-        });
-        await this.storage.transaction('rw', this.storage.annotation, this.storage.files, async () => {
-            await this.storage.annotation.each(async item => {
-                let images = this.parseHTML(item.annotation.fulltext).querySelectorAll('img');
-                for (let image of images) {
-                    await this.addFile(
-                        image.src,
-                        ['笔记'],
-                        {
-                            caption: item.annotation.title,
-                            alt: item.annotation.abstract,
-                            from: item.annotation.url,
-                        },
-                        '笔记/' + escapeFolderName(item.annotation.title)
-                    );
-                }
-            });
-        });
-        await this.storage.transaction('rw', this.storage.status, this.storage.files, async () => {
-            await this.storage.status.each(async item => {
-                if (item.status.images) {
-                    let statusUrl = item.status.sharing_url;
-                    for (let image of item.status.images) {
-                        await this.addFile(image.large.url, ['广播'], { from: statusUrl }, '广播');
-                        await this.addFile(image.normal.url, ['广播'], { from: statusUrl }, 'thumbnail');
-                    }
-                }
-                if (item.status.reshared_status && item.status.reshared_status.images) {
-                    let statusUrl = item.status.reshared_status.sharing_url;
-                    for (let image of item.status.reshared_status.images) {
-                        await this.addFile(image.large.url, ['广播'], { from: statusUrl }, '广播');
-                        await this.addFile(image.normal.url, ['广播'], { from: statusUrl }, 'thumbnail');
-                    }
-                }
-            });
-        });
+        const result = await checkedJSON(response, data =>
+            typeof data.public_id === 'string' && data.public_id.trim() && data.resource_type === 'image');
+        const row = {url, cloudName: this.cloudName, save: {public_id: result.public_id}};
+        if (existing) row.id = existing.id;
+        await this.storage.files.put(row);
+        this.step();
     }
 
     async run() {
-        let settings = await Settings.load(TASK_FILES_SETTINGS);
-        Settings.apply(this, settings);
-        if (!this.cloudName) {
-            this.logger.warning('Missing setting of cloudinary cloud name.');
-            return;
+        const settings = await Settings.load(TASK_FILES_SETTINGS);
+        const cloud = settings['同步图片.cloudName'];
+        if (typeof cloud !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(cloud.trim())) {
+            throw new TaskError('请在「常规」中设置有效的 Cloudinary 云名称。');
         }
-
-        await this.extractImages();
-
-        this.total = await this.storage.files.filter(row => {
-            return !(row.save);
-        }).count();
-        if (this.total == 0) {
-            return;
+        this.cloudName = cloud.trim();
+        this.total = this.skipped = 0;
+        if (!globalThis.confirm?.('将把备份中明确公开的图片上传到 Cloudinary 云「' + this.cloudName +
+            '」。请先确认备份中的公开状态仍然有效。图片可能公开可见，也可能包含位置等内嵌信息。只发送图片文件和上传预设，不附带原网址、账号或说明。是否继续？')) {
+            throw new TaskError('已取消图片上传。');
         }
-
-        let escapePath = path => {
-            let dirs = path.split('/');
-            let folderName = dirs.pop();
-            if (folderName.trim() == '') {
-                folderName = folderName.replaceAll(' ', '␣');
-            } else if (folderName.startsWith(' ')) {
-                folderName = folderName.replace('.', '␣');
-            } else if (folderName.replaceAll('.', '') == '') {
-                folderName = folderName.replaceAll('.', '·');
-            } else if (folderName.startsWith('.')) {
-                folderName = folderName.replace('.', '·');
-            }
-            dirs.push(folderName);
-            return dirs.join('/');
-        };
-
-        let uploadURL = UPLOAD_URL.replace('{cloud}', this.cloudName);
-
-        let pageCount = Math.ceil(this.total / PAGE_SIZE);
-        for (let i = 0; i < pageCount; i ++) {
-            let rows = await this.storage.files.filter(row => {
-                return !(row.save);
-            }).limit(PAGE_SIZE).toArray();
-
-            for (let row of rows) {
-                if (!row.url) {
-                    this.step();
-                    continue;
-                }
-                let postData = new URLSearchParams();
-                postData.append('file', row.url);
-                postData.append('upload_preset', 'douban');
-                postData.append('tags', row.tags);
-                postData.append('context', encodeContext(row.meta));
-                postData.append('folder', `${this.targetUser.uid}/${escapePath(row.path)}`);
-
-                let fetch = await this.fetch
-                let response = await fetch(uploadURL, {
-                    method: 'POST',
-                    body: postData,
-                }, true);
-                if (response.status >= 500) {
-                    throw new TaskError('Cloudinary 接口异常');
-                }
-                let savedData = await response.json();
-                if (response.status == 400 && !savedData['error']['message'].startsWith('Error in loading http')) {
-                    throw new TaskError('Cloudinary 接口返回错误');
-                }
-                await this.storage.files.update(row.id, {
-                    save: savedData,
-                })
-                this.step();
-            }
+        try {
+            const urls = await this.extractImages();
+            this.total = urls.size;
+            for (const url of urls) await this.upload(url);
+        } finally {
+            reportSkips(this);
         }
-
-        this.complete();
     }
 
     get name() {

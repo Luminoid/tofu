@@ -11,7 +11,7 @@ export default class Doulist extends Task {
     compareDoulist(l, r) {
         if (l.desc != r.desc) return false;
         if (l.title != r.title) return false;
-        if (l.tags.sort().toString() != r.tags.sort().toString()) return false;
+        if ([...(l.tags || [])].sort().toString() != [...(r.tags || [])].sort().toString()) return false;
         return true;
     }
 
@@ -22,8 +22,8 @@ export default class Doulist extends Task {
 
     async run() {
         let version = this.jobId;
-        this.total = this.targetUser.following_doulist_count + this.targetUser.owned_doulist_count;
-        if (this.total == 0) {
+        this.total = (this.targetUser.following_doulist_count ?? 0) + (this.targetUser.owned_doulist_count ?? 0);
+        if (this.targetUser.following_doulist_count === 0 && this.targetUser.owned_doulist_count === 0) {
             return;
         }
         await this.storage.table('version').put({table: 'doulist', version: version, updated: Date.now()});

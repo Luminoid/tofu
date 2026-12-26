@@ -20,7 +20,6 @@ export default class Annotation extends Task {
 
     async run() {
         let version = this.jobId;
-        await this.storage.table('version').put({table: 'annotation', version: version, updated: Date.now()});
 
         let baseURL = URL_ANNOTATIONS
             .replace('{ck}', this.session.cookies.ck)
@@ -41,18 +40,18 @@ export default class Annotation extends Task {
                 for (let annotation of collection.annotations) {
                     let row = await this.storage.annotation.get(parseInt(annotation.id));
                     let fulltext = await this.fetchAnnotation(annotation.url);
+                    if (fulltext === undefined) throw new TaskError('未能读取笔记正文，已停止更新。');
+                    annotation.fulltext = fulltext;
+                    annotation.subject = subject;
                     if (row) {
                         let lastVersion = row.version;
                         row.version = version;
                         if (fulltext !== row.annotation.fulltext) {
                             !row.history && (row.history = {});
                             row.history[lastVersion] = row.annotation;
-                            annotation.fulltext = fulltext;
-                            row.annotation = annotation;
                         }
+                        row.annotation = annotation;
                     } else {
-                        annotation.fulltext = fulltext;
-                        annotation.subject = subject;
                         row = {
                             id: parseInt(annotation.id),
                             version: version,
@@ -65,6 +64,7 @@ export default class Annotation extends Task {
                 this.step();
             }
         }
+        await this.storage.table('version').put({table: 'annotation', version: version, updated: Date.now()});
         this.complete();
     }
 

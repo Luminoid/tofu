@@ -1,500 +1,378 @@
 'use strict';
 import Settings from './settings.js';
+import Job, {checkin} from './services/Job.js';
 import Storage from './storage.js';
-import Job from './services/job.js';
-import Task from "./services/Task.js";
-import AsyncBlockingQueue from "./services/AsyncBlockingQueue.js";
-import StateChangeEvent from "./services/StateChangeEvent.js";
-import Logger from "./services/Logger.js";
-import {taskFromJSON} from "./services/task_deserialize.js";
+import TaskError, {diagnosticCounts} from './services/TaskError.js';
+import {LIBRARY_LOCK as RUNNER, withLibraryLock, protectFolderBeforeDeletion, folderStatus} from './services/FolderBackup.js';
 
-
-/**
- * Service settings
- */
 export const SERVICE_SETTINGS = {
     'service.debug': false,
     'service.requestInterval': 1000,
     'service.cloudinary': '',
 };
 
-/**
- * Class Service
- */
+const KEY = 'backupJob';
+const SESSION = chrome.storage.session;
+
+const TASKS = new Map([
+    ['interest', '影/音/书/游/剧'], ['review', '评论'], ['status', '广播'],
+    ['following', '关注'], ['follower', '被关注'], ['blacklist', '黑名单'], ['note', '日记'],
+    ['photo', '相册'], ['annotation', '笔记'], ['doumail', '豆邮'], ['doulist', '豆列'],
+    ['board', '留言板'], ['files', '同步图片'], ['migrate/interest', '标记影音书游剧'],
+    ['migrate/annotation', '发布笔记'], ['migrate/follow', '加关注'],
+    ['migrate/blacklist', '加黑名单'], ['migrate/review', '发布评论'], ['migrate/note', '发布日记']
+]);
+
+const MAX_DIAGNOSTICS = 200;
+const MAX_RETAINED_PROBLEMS = 20;
+const taskEvents = new Set(['mailList', 'mailTotal', 'mailSaved', 'mailBatch', 'mailEstimate', 'mailWarning', 'mailDenied',
+    'mailContact', 'statusPage', 'statusWebPage', 'statusFallback', 'statusRepeated', 'statusFormat', 'outboundSkipped']);
+const routineEvents = new Set(['started', 'resumed', 'taskStarted', 'taskCompleted', 'completed',
+    'progress', 'info', 'mailList', 'mailTotal', 'mailSaved', 'mailBatch', 'folderSaved', 'statusPage', 'statusWebPage']);
+const reasons = {
+    timeout: '请求超时，请稍后重试。', network: '请求失败，请检查网络连接后重试。',
+    quota: '浏览器存储空间不足，请释放空间后重试。', storage: '读写本地备份失败，请检查浏览器存储空间。',
+    response: '返回内容异常，请确认登录后重试。', parse: '无法解析页面，请检查登录状态或页面格式。',
+    runtime: '处理数据时发生错误，请查看服务日志。', stopped: '任务已停止。已保存的记录仍可导出。'
+};
+
+function activeTask(job) {
+    const task = job.metrics?.task || (job.activeTask && job.tasks.find(name => !job.completed?.includes(name)));
+    return TASKS.has(task) ? task : 'prepare';
+}
+
+export function isDiagnosticProblem(entry) {
+    if (entry.code === 'request') return !entry.status || entry.status >= 400;
+    return !routineEvents.has(entry.code);
+}
+
+function recordDiagnostic(job, details, task = activeTask(job)) {
+    const entries = job.diagnostics ??= [];
+    entries.push({time: Date.now(), task, ...details});
+    if (entries.length > MAX_DIAGNOSTICS) {
+        // Keep recent failures through noisy debug runs, leaving room for
+        // the newest activity even if a job encounters many errors.
+        const index = entries.findIndex(entry => !isDiagnosticProblem(entry));
+        entries.splice(index >= 0 && index < MAX_RETAINED_PROBLEMS ? index : 0, 1);
+    }
+}
+
+function metrics(job, overall = false, now = Date.now()) {
+    const run = job.metrics;
+    if (!run) return {};
+    const task = overall ? null : run.task;
+    const progress = task && job.progress[job.tasks.indexOf(task)];
+    return {
+        ...diagnosticCounts(progress || {}),
+        elapsed: Math.max(0, now - (task ? run.taskAt : run.startedAt)),
+        requests: run.requests - (task ? run.offset : 0)
+    };
+}
+
+function operation(url) {
+    if (url.hostname === 'api.cloudinary.com') return 'upload';
+    if (url.pathname === '/mine/') return 'login';
+    if (url.pathname === '/doumail/') return 'mailList';
+    if (url.pathname === '/j/doumail/loadmore') return 'mailHistory';
+    if (url.pathname.startsWith('/rexxar/api/v2/status/user_timeline/')) return 'statusList';
+    if (url.pathname.startsWith('/rexxar/api/v2/status/')) return 'statusDetail';
+    if (/^\/people\/[^/]+\/statuses\/?$/.test(url.pathname)) return 'statusWeb';
+    if (/^\/rexxar\/api\/v2\/user\/[^/]+\/?$/.test(url.pathname)) return 'profile';
+    if (/^\/(?:rexxar\/api|j|api)\//.test(url.pathname)) return 'api';
+    return 'page';
+}
+
+// The service tab owns the DOM-dependent tasks. A Web Lock limits execution
+// to one tab and is released automatically if that tab is closed. Other pages
+// see only the job description and its latest progress, never the session.
 export default class Service extends EventTarget {
-    static STATE_STOPPED = 1;
-    static STATE_START_PENDING = 2;
-    static STATE_STOP_PENDING = 3;
-    static STATE_RUNNING = 4;
+    name = 'service';
+    lastRequest = 0;
 
-    /**
-     * Constructor
-     */
-    constructor() {
-        super();
-        this._currentJob = null;
-        this._ports = new Map();
-        this._jobQueue = new AsyncBlockingQueue();
-        this._status = Service.STATE_STOPPED;
-        this.lastRequest = 0;
-        chrome.runtime.onConnect.addListener(port => this.onConnect(port));
+    static getInstance() {
+        return this.instance ??= new Service().loadSettings();
     }
 
-    toJSON() {
-        return {
-            _currentJob: this._currentJob ? this._currentJob.toJSON() : null, // 序列化当前任务
-            _ports: Array.from(this._ports.entries()), // 将 Map 转换为数组
-            _jobQueueTasks: this._jobQueue.promises.length > 0 ? this._jobQueue.promises : [], // 保存任务队列内容
-            _status: this._status,
-            lastRequest: this.lastRequest,
-            _debug: this._debug
-        };
-    }
-
-    static fromJSON(json, service) {
-        const instance = new Service();
-        instance._currentJob = json._currentJob ? Job.fromJSON(json._currentJob, service, service.storage) : null; // 反序列化当前任务
-        instance._ports = new Map(json._ports); // 将数组转换回 Map
-        instance._status = json._status;
-        instance.lastRequest = json.lastRequest;
-        instance._debug = json._debug;
-
-        // 重新初始化任务队列
-        instance._jobQueue = new AsyncBlockingQueue();
-        if (json._jobQueueTasks && json._jobQueueTasks.length > 0) {
-            for (let taskJson of json._jobQueueTasks) {
-                instance._jobQueue.enqueue(taskFromJSON(taskJson, service.fetch, service.logger, service.storage));
-            }
-        }
-
-        return instance;
-    }
-
-
-    /**
-     * Load settings
-     */
     async loadSettings() {
-        let settings = await Settings.load(SERVICE_SETTINGS);
-        Settings.apply(this, settings);
-        this.logger.debug('Service settings loaded.');
+        Settings.apply(this, await Settings.load(SERVICE_SETTINGS));
+        this.requestInterval = Math.max(1000, Number(this.requestInterval) || 1000);
         return this;
     }
 
-    /**
-     * Get name
-     */
-    get name() {
-        return 'service';
+    async read() {
+        return (await SESSION.get(KEY))[KEY];
     }
 
-    /**
-     * Get debug mode
-     * @returns {boolean}
-     */
-    get debug() {
-        return this._debug;
+    async save(job) {
+        if (job.metrics) job.metrics.updatedAt = Date.now();
+        await SESSION.set({[KEY]: job});
     }
 
-    /**
-     * Set debug mode
-     * @param {boolean} value
-     */
-    set debug(value) {
-        if (this._debug === !!value) {
-            let logger = this.logger;
-            logger.level = logger.LEVEL_DEBUG;
-            logger.addEventListener('log', event => {
-                let entry = event.detail;
-                let datetime = new Date(entry.time).toISOString();
-                console.log(`[${datetime}] ${entry.levelName}: ${entry.message}`);
-            })
-        }
-    }
-
-    /**
-     * Get logger
-     * @returns {Logger}
-     */
-    get logger() {
-        let logger = this._logger;
-        if (!logger) {
-            this._logger = logger = new Logger();
-        }
-        return logger;
-    }
-
-    /**
-     * Get port unique name
-     * @param {chrome.runtime.Port} port
-     * @returns {string}
-     */
-    getPortName(port) {
-        let tab = port.sender.tab;
-        return `${port.name}-${tab.windowId}-${tab.id}`;
-    }
-
-    /**
-     * On connect
-     * @param {chrome.runtime.Port} port
-     */
-    onConnect(port) {
-        this._ports.set(this.getPortName(port), port);
-        port.onMessage.addListener(message => this.onMessage(port, message));
-        port.onDisconnect.addListener(port => this.onDisconnect(port));
-    }
-
-    /**
-     * On disconnect
-     * @param {chrome.runtime.Port} port
-     */
-    onDisconnect(port) {
-        this._ports.delete(this.getPortName(port));
-    }
-
-    /**
-     * On receive message
-     * @param {chrome.runtime.Port} port
-     * @param {any} message
-     */
-    onMessage(port, message) {
-        switch (message.type) {
-            case 'syscall':
-            let retVal = this[message.method].apply(this, message.args);
-            port.postMessage({
-                type: message.type,
-                id: message.id,
-                return: retVal
-            });
-            break;
-        }
-    }
-
-    /**
-     * Post message
-     * @param {chrome.runtime.Port} port
-     * @param {any} message
-     */
-    postMessage(port, message) {
-        try {
-            return port.postMessage(message);
-        } catch (e) {
-            return false;
-        }
-    }
-
-    /**
-     * Broadcast message
-     * @param {any} message
-     */
-    broadcast(message) {
-        for (let port of this._ports.values()) {
-            this.postMessage(port, message);
-        }
-    }
-
-    /**
-     * Ping test
-     * @param {any} payload
-     * @returns {string}
-     */
-    ping(payload) {
-        return {'pang': payload};
-    }
-
-    /**
-     * Get status code
-     * @return {number}
-     */
-    get status() {
-        return this._status;
-    }
-
-    /**
-     * Start handling task queue
-     */
-    async start() {
-        console.log("service start", this._jobQueue)
-        let originalState = this._status;
-        if (originalState !== Service.STATE_STOPPED) return false;
-        this._status = Service.STATE_START_PENDING;
-        this.dispatchEvent(new StateChangeEvent(originalState, this._status));
-        this.logger.debug('Starting service...');
-        if (this._continuation) {
-            this._continuation();
-        }
-        await this.saveState();
-        return true;
-    }
-
-    /**
-     * Stop handling task queue
-     */
-    async stop() {
-        console.log("service stop")
-        let originalState = this._status;
-
-        switch (originalState) {
-            case Service.STATE_RUNNING:
-            this._status = Service.STATE_STOP_PENDING;
-            this.dispatchEvent(new StateChangeEvent(originalState, this._status));
-            this.logger.debug('Stopping service...');
-            break;
-
-            case Service.STATE_START_PENDING:
-            this._status = Service.STATE_STOPPED;
-            this.dispatchEvent(new StateChangeEvent(originalState, this._status));
-            this.logger.debug('Service stopped.');
-            break;
-
-            default:
-            return false;
-        }
-        await this.saveState();
-        return true;
-    }
-
-    /**
-     * Create a job
-     * @param  {string} targetUserId
-     * @param  {string} localUserId
-     * @param  {Array} tasks
-     * @param  {boolean} isOffline
-     */
-    async createJob(targetUserId, localUserId, tasks, isOffline = false) {
-        console.log(`service createJob targetUserId ${targetUserId} localUserId ${localUserId} isOffline ${isOffline}`, tasks)
-        this.logger.debug('Creating a job...');
-        let job = new Job(this, targetUserId, localUserId, isOffline);
-        for (let {name, args} of tasks) {
+    async deleteBackup(userId) {
+        const id = Number(userId);
+        if (!Number.isSafeInteger(id) || id <= 0) return false;
+        return withLibraryLock(async () => {
+            const db = new Storage();
             try {
-                let taskFile = `./tasks/${name.toLowerCase()}.js`
-                console.log(`taskFile ${taskFile}`)
-                let module = await import(taskFile);
-                if (typeof args == 'undefined') {
-                    args = [];
+                const account = await db.global.account.get(id);
+                if (!account) return false;
+                const current = await this.read();
+                if (current?.state === 'queued') throw new TaskError('请先完成待处理的任务。');
+                if (current && ([current.owner, current.localUserId, current.targetUserId].some(value => Number(value) === id)
+                    || (current.targetUserId && current.targetUserId === account.userSymbol))) {
+                    await SESSION.remove(KEY);
                 }
-                let task = new module.default(...args);
-                console.log("add task", task)
-                job.addTask(task);
-            } catch (e) {
-                console.error('Fail to create task:' + e)
-                this.logger.error('Fail to create task:' + e);
-            }
-        }
-        this._jobQueue.enqueue(job);
-        await this.saveState();
-        return job;
-    }
-
-    /**
-     * Continue the task
-     */
-    continue() {
-        console.log(`service continue ${this._status}`);
-        let executor;
-        let originalState = this._status;
-
-        switch (originalState) {
-            case Service.STATE_RUNNING:
-                // let promise = Promise.resolve();
-                // console.log(`service continue promise is undefined? ${promise === undefined}`);
-                // return promise;
-                return Promise.resolve();
-
-            case Service.STATE_START_PENDING:
-                executor = resolve => {
-                    this._status = Service.STATE_RUNNING;
-                    this.dispatchEvent(new StateChangeEvent(originalState, this._status));
-                    this.logger.debug('Service started.');
-                    resolve();
-                };
-                break;
-
-            case Service.STATE_STOP_PENDING:
-                executor = resolve => {
-                    this._status = Service.STATE_STOPPED;
-                    this.dispatchEvent(new StateChangeEvent(originalState, this._status));
-                    this.logger.debug('Service stopped.');
-                    this._continuation = resolve;
-                };
-                break;
-
-            case Service.STATE_STOPPED:
-                executor = resolve => {
-                    this._continuation = resolve;
-                };
-                break;
-
-            default:
-                // 处理未定义的状态
-                return Promise.resolve();
-        }
-
-        // await this.saveState();
-        return new Promise(executor);
-    }
-
-    /**
-     * Get ready for running task
-     */
-    async ready() {
-        console.log("service ready")
-        let originalState = this._status;
-        switch (originalState) {
-            case Service.STATE_RUNNING:
-                this._status = Service.STATE_START_PENDING;
-                this.dispatchEvent(new StateChangeEvent(originalState, this._status));
-                this.logger.debug('Service is pending...');
-                break;
-            case Service.STATE_START_PENDING:
-                return Promise.resolve();
-        }
-        await this.saveState();
-        return this.continue();
-    }
-
-    /**
-     * Get current job
-     * @returns {Job|null}
-     */
-    get currentJob() {
-        return this._currentJob;
-    }
-
-    static async getInstance() {
-        // console.log(`getInstance _instance存在吗？ ${!!Service._instance}`)
-        if (!Service._instance) {
-            let storedData = await chrome.storage.session.get("serviceState");
-            if (storedData.serviceState) {
-                console.log("🔄 从存储恢复 Service 状态...");
-                Service._instance = new Service();
-                await Service._instance.restoreState();
-            } else {
-                console.log("🆕 创建新的 Service 实例...");
-                Service._instance = new Service();
-            }
-            Service.startup();
-            await Service._instance.start();
-        }
-        return Service._instance;
-    }
-
-    async saveState() {
-        const state = this.toJSON(); // 调用 toJSON 方法序列化
-        await chrome.storage.session.set({ serviceState: state });
-        console.log('Service 状态已保存');
-    }
-
-    async restoreState() {
-        const storedData = await chrome.storage.session.get("serviceState");
-        if (storedData.serviceState) {
-            const state = storedData.serviceState;
-            const restoredService = Service.fromJSON(state, this); // 调用 fromJSON 方法反序列化
-
-            // 将恢复的状态赋值给当前实例
-            this._currentJob = restoredService._currentJob;
-            this._ports = restoredService._ports;
-            this._jobQueue = restoredService._jobQueue;
-            this._status = restoredService._status;
-            this.lastRequest = restoredService.lastRequest;
-            this._debug = restoredService._debug;
-
-            console.log('Service 状态已恢复');
-        }
-    }
-
-
-    /**
-     * Startup service
-     * @returns {Service}
-     */
-    static async startup() {
-        console.log(`service startup state ${Service._instance._status}`)
-        const RUN_FOREVER = true;
-
-        let service = await Service.getInstance();
-        await service.loadSettings();
-        let logger = service.logger;
-
-        let lastRequest = 0;
-
-        while (RUN_FOREVER) {
-            console.debug("RUN_FOREVER")
-            await service.ready();
-            if (!service._currentJob) {
-                console.log('Waiting for the job...');
-                logger.debug('Waiting for the job...');
-                service._currentJob = await service._jobQueue.dequeue();
-            }
-            try {
-                await service.continue();
-                console.log('Performing job...');
-                logger.debug('Performing job...');
-                await service._currentJob.run();
-                console.log('Job completed...');
-                logger.debug('Job completed...');
-                service._currentJob = null;
-            } catch (e) {
-                console.error(e)
-                logger.error(e);
-                await service.stop();
+                await protectFolderBeforeDeletion();
+                if (!await db.drop(id)) return false;
             } finally {
-                await service.saveState();
+                db.global.close();
             }
+            await folderStatus({locked: true});
+            return true;
+        });
+    }
+
+    async createJob(targetUserId, localUserId, tasks, isOffline = false) {
+        const names = tasks.map(({name}) => name.toLowerCase());
+        if (!names.length || names.some(name => !TASKS.has(name) || name.startsWith('migrate/') !== !!localUserId)
+            || (localUserId && (targetUserId || isOffline)) || (isOffline && (!targetUserId || names.some(name => name !== 'files')))) {
+            throw new TaskError('请选择有效的备份项目。');
+        }
+        return navigator.locks.request(RUNNER, {ifAvailable: true}, async lock => {
+            if (!lock || (await this.read())?.state === 'queued') {
+                throw new TaskError('已有任务，请先在服务页查看进度。');
+            }
+            const job = {
+                id: crypto.randomUUID(), state: 'queued', targetUserId, localUserId, isOffline,
+                tasks: names, completed: [], progress: [], message: '已收到任务'
+            };
+            await this.save(job);
+            return job;
+        });
+    }
+
+    async stop() {
+        const job = await this.read();
+        if (job?.state === 'running') {
+            await SESSION.set({stopJob: job.id});
         }
     }
 
-    static async getFetchURL(service) {
-        let logger = service.logger;
-        let lastRequest = 0;
+    async checkStop(job) {
+        if ((await SESSION.get('stopJob')).stopJob === job.id) {
+            throw new TaskError('任务已停止。已保存的记录仍可导出。');
+        }
+    }
 
-        return async (resource, init = {}, continuous = false, retries = 2) => {
-            let promise =  service.continue();
-            if(promise === undefined) {
-                console.error("promise is undefined!");
+    // Called only from the service page. Opening another view must never
+    // launch the same job again or silently replay an interrupted write.
+    async open() {
+        await navigator.locks.request(RUNNER, {ifAvailable: true}, async lock => {
+            if (!lock) return;
+            const job = await this.read();
+            if (job?.state === 'queued') {
+                await this.execute(job);
+            } else if (job?.state === 'running') {
+                job.state = 'interrupted';
+                job.message = '任务已中断。请确认登录账号后再继续备份。';
+                recordDiagnostic(job, {code: 'interrupted', ...metrics(job, false, job.metrics?.updatedAt)});
+                delete job.metrics;
+                await this.save(job);
             }
-            let requestInterval = lastRequest + service.requestInterval - Date.now();
+        });
+    }
 
-            // 如果请求间隔大于 0，则等待
-            if (!continuous && requestInterval > 0) {
-                promise = promise.then(() => {
-                    return new Promise(resolve => {
-                        setTimeout(resolve, requestInterval);
-                    });
-                });
+    async resume(id) {
+        await navigator.locks.request(RUNNER, {ifAvailable: true}, async lock => {
+            if (!lock) return;
+            const job = await this.read();
+            if (job?.id === id && Service.canResume(job)) {
+                await this.execute(job);
             }
+        });
+    }
 
-            let fetchResolve = () => {
-                try {
-                    let url = Request.prototype.isPrototypeOf(resource) ? resource.url : resource.toString();
-                    lastRequest = Date.now();
-                    console.log(`Fetching ${url}...`, resource);
+    static canResume(job) {
+        return job && ['interrupted', 'failed', 'stopped'].includes(job.state)
+            && job.tasks.every(name => name !== 'files' && !name.startsWith('migrate/'));
+    }
 
-                    // 直接使用传入的 init 参数，不再修改 Header
-                    return fetch(resource, init).catch(e => {
-                        if (retries > 0) {
-                            logger.debug(e);
-                            logger.debug(`Attempt to fetch ${retries} times...`);
-                            retries--;
-                            return fetchResolve();
-                        } else {
-                            throw e;
-                        }
-                    });
-                } catch (error) {
-                    console.error(error)
-                    logger.error("Fetch error:", error);
-                    return Promise.reject(error);
+    static taskLabel(name) {
+        if (name === 'job') return '备份任务';
+        return TASKS.get(name) || '准备任务';
+    }
+
+    startTask(job, name) {
+        const run = job.metrics;
+        this.httpFailure = undefined;
+        run.task = name;
+        run.taskAt = run.lastProgress = Date.now();
+        run.offset = run.lastCount = run.requests;
+        recordDiagnostic(job, {code: 'taskStarted'});
+    }
+
+    reportProgress(job) {
+        const run = job.metrics;
+        if (!run?.task || (run.requests - run.lastCount < 10 && Date.now() - run.lastProgress < 30000)) return;
+        run.lastCount = run.requests;
+        run.lastProgress = Date.now();
+        recordDiagnostic(job, {code: 'progress', ...metrics(job)});
+    }
+
+    completeTask(job) {
+        recordDiagnostic(job, {code: 'taskCompleted', ...metrics(job)});
+        delete job.metrics.task;
+        delete job.activeTask;
+    }
+
+    incompleteTask(job, details) {
+        recordDiagnostic(job, {...metrics(job), ...details});
+        delete job.metrics.task;
+        delete job.activeTask;
+    }
+
+    reportFolder(job, result) {
+        if (result.state === 'off') return;
+        if (result.state === 'current') {
+            recordDiagnostic(job, {code: 'folderSaved', written: result.written, reused: result.reused});
+        } else {
+            recordDiagnostic(job, {code: result.state === 'permission' ? 'folderPermission' : 'folderFailure'});
+        }
+    }
+
+    // Validate after the picker returns. Keep the runner lock through the
+    // file commit so neither a replacement task nor deletion can race it.
+    async refresh(previous, {initial = false, write} = {}) {
+        return navigator.locks.request(RUNNER, {ifAvailable: true}, async lock => {
+            const current = await this.read();
+            if (!lock || !current || current.id !== previous.id || current.state !== 'completed'
+                || current.owner !== previous.owner || !current.owner || current.targetUserId
+                || current.localUserId || !current.completed.includes('interest')) {
+                throw new TaskError('当前任务已变化。');
+            }
+            if (initial) {
+                const {userInfo} = await checkin(url => this.fetch(current, url));
+                if (String(userInfo.id) !== current.owner) throw new TaskError('登录账号已变化。');
+            } else {
+                const job = {
+                    id: previous.id, owner: previous.owner, tasks: ['interest'],
+                    incremental: true, progress: [], completed: [], diagnostics: current.diagnostics || []
+                };
+                await this.execute(job);
+                if (job.state !== 'completed') throw new TaskError(job.message);
+            }
+            return write?.();
+        });
+    }
+
+    async execute(job) {
+        await SESSION.remove('stopJob');
+        delete job.activeTask;
+        this.httpFailure = undefined;
+        job.metrics = {startedAt: Date.now(), requests: 0};
+        recordDiagnostic(job, {code: Service.canResume(job) ? 'resumed' : 'started'}, 'job');
+        job.state = 'running';
+        job.message = '正在准备任务，请保持此服务页打开。';
+        await this.save(job);
+        try {
+            const tasks = [];
+            for (const name of job.tasks) {
+                if (!TASKS.has(name)) throw new TaskError('未知的任务类型。');
+                if (job.completed.includes(name)) continue;
+                const {default: TaskClass} = await import('./tasks/' + name + '.js');
+                tasks.push({name, task: new TaskClass()});
+            }
+            // Legacy log calls pass record titles, IDs and server messages.
+            // Only keep their severity and task counters, never their arguments.
+            this.logger = {
+                info: () => this.debug && recordDiagnostic(job, {code: 'info'}),
+                warning: () => recordDiagnostic(job, {code: 'warning', ...metrics(job)}),
+                event: (code, context) => {
+                    if (!taskEvents.has(code) || (code === 'mailBatch' && !this.debug)) return;
+                    recordDiagnostic(job, {code, ...diagnosticCounts(context)});
                 }
             };
-            if(promise === undefined) {
-                console.error("then之前，promise is undefined!");
-                promise = Promise.resolve()
+            const runner = new Job(this, job, tasks);
+            const incomplete = await runner.run();
+            if (incomplete?.length) {
+                job.state = 'failed';
+                job.message = incomplete.join(' ');
+            } else {
+                job.state = 'completed';
+                job.message = job.tasks.some(name => name === 'files' || name.startsWith('migrate/'))
+                    ? '任务完成。请核对成功和跳过的项目数量。' : '任务完成。请到「浏览备份」选择账号并导出。';
+                recordDiagnostic(job, {code: 'completed', ...metrics(job, true)}, 'job');
             }
-            promise = promise.then(fetchResolve);
-            service.dispatchEvent(new Event("progress"));
-            return promise;
+        } catch (error) {
+            const stopped = (await SESSION.get('stopJob')).stopJob === job.id;
+            job.state = stopped ? 'stopped' : 'failed';
+            const details = stopped ? {code: 'stopped'} : TaskError.diagnostic(error);
+            // Some tasks handle a 404 themselves. Preserve that behavior and
+            // only report the last HTTP failure when they throw a TaskError.
+            if (details.code === 'task' && this.httpFailure) {
+                Object.assign(details, {code: 'http', stage: 'fetch', status: this.httpFailure});
+            }
+            recordDiagnostic(job, {...metrics(job), ...details});
+            const reason = !stopped && error instanceof TaskError ? error.message :
+                reasons[details.code] || reasons.runtime;
+            job.message = [job.activeTask, reason].filter(Boolean).join('，');
+        } finally {
+            delete this.logger;
+            delete job.metrics;
         }
+        await this.save(job);
     }
 
+    async fetch(job, resource, init = {}, expectedCK) {
+        const url = new URL(resource instanceof Request ? resource.url : resource);
+        const method = String(init.method || resource.method || 'GET').toUpperCase();
+        const douban = url.hostname === 'douban.com' || url.hostname.endsWith('.douban.com');
+        const media = method === 'GET' && /(^|\.)doubanio\.com$/.test(url.hostname);
+        const upload = method === 'POST' && url.hostname === 'api.cloudinary.com'
+            && /^\/v1_1\/[\w-]+\/image\/upload$/.test(url.pathname) && job.tasks?.includes('files');
+        if (url.protocol !== 'https:' || url.username || url.password || url.port || !(douban || media || upload)) {
+            throw new TaskError('不支持的请求地址。');
+        }
+        const wait = this.lastRequest + this.requestInterval - Date.now();
+        if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+        await this.checkStop(job);
+        if (douban && expectedCK && (await chrome.cookies.get({url: 'https://m.douban.com/', name: 'ck'}))?.value !== expectedCK) {
+            throw new TaskError('登录状态已变化，请重新确认账号。', {code: 'login', stage: 'login'});
+        }
+        this.lastRequest = Date.now();
+        const headers = new Headers(douban ? init.headers : undefined);
+        headers.delete('X-Override-Referer');
+        headers.delete('X-Override-Origin');
+        let response;
+        const startedAt = Date.now();
+        const requests = job.metrics && ++job.metrics.requests;
+        try {
+            response = await fetch(resource, {
+                ...init, headers, credentials: douban && init.credentials !== 'omit' ? 'include' : 'omit',
+                redirect: !douban || method !== 'GET' ? 'error' : init.redirect || 'follow',
+                referrerPolicy: 'no-referrer',
+                signal: AbortSignal.timeout(30000)
+            });
+        } catch (error) {
+            throw TaskError.annotate(error, {stage: 'fetch'});
+        } finally {
+            if (this.debug && requests) {
+                const {page, conversation, batch} = metrics(job);
+                recordDiagnostic(job, {
+                    code: 'request', requests, operation: operation(url),
+                    method: ['GET', 'POST'].includes(method) ? method : 'OTHER',
+                    elapsed: Math.max(0, Date.now() - startedAt),
+                    ...diagnosticCounts({page, conversation, batch, status: response?.status})
+                });
+            }
+        }
+        this.httpFailure = Number.isInteger(response.status) && response.status >= 400 && response.status <= 599
+            ? response.status : undefined;
+        if (douban && ([401, 403, 429].includes(response.status) ||
+            /^https:\/\/(accounts|sec)\.douban\.com\//.test(response.url))) {
+            throw new TaskError('豆瓣要求登录或验证，或访问过于频繁。请在豆瓣确认账号，稍后再试。',
+                {stage: 'fetch', code: 'login', status: response.status});
+        }
+        return response;
+    }
 }

@@ -1,5 +1,4 @@
 import TaskError from "./TaskError.js";
-import Storage  from "../storage.js";
 
 export default class Task {
     /**
@@ -51,7 +50,6 @@ export default class Task {
         return {
             taskType: this.constructor.name, // 存储类名
             jobId: this.jobId,
-            session: this.session,
             targetUser: this.targetUser,
             isOtherUser: this.isOtherUser,
             total: this.total,

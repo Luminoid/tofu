@@ -1,148 +1,120 @@
 'use strict';
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
-
+import {removedSubject, subjectID} from '../interests.js';
 
 const PAGE_SIZE = 50;
-const URL_INTERESTS = 'https://m.douban.com/rexxar/api/v2/user/{uid}/interests?type={type}&status={status}&start={start}&count={count}&ck={ck}&for_mobile=1';
-const URL_TOTAL = 'https://m.douban.com/rexxar/api/v2/user/{uid}/interests?ck={ck}&count=1&for_mobile=1';
-
 
 export default class Interest extends Task {
-    async getTotal() {
-        let totalURL = URL_TOTAL
-            .replace('{ck}', this.session.cookies.ck)
-            .replace('{uid}', this.targetUser.id);
-        let fetch = await this.fetch
-        let response = await fetch(totalURL, {headers: {'X-Override-Referer': 'https://m.douban.com/mine/'}});
-        if (response.status !== 200) {
-            throw new TaskError('豆瓣服务器返回错误');
-        }
-        let json = await response.json();
-        return parseInt(json.total);
+    compareInterest(previous, next) {
+        const tags = item => JSON.stringify([...(item.tags || [])].sort());
+        return previous.status === next.status && previous.comment === next.comment
+            && previous.is_private === next.is_private && previous.privacy === next.privacy
+            && previous.is_public === next.is_public && previous.visibility === next.visibility
+            && previous.rating?.value === next.rating?.value
+            && tags(previous) === tags(next);
     }
 
-    compareInterest(l, r) {
-        if (l.status !== r.status) return false;
-        if (l.comment !== r.comment) return false;
-        if (l.rating !== r.rating) {
-            if (l.rating && r.rating) {
-                if (l.rating.value !== r.rating.value) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
+    async processInterest(interest, version, type) {
+        const subject = Number(subjectID(interest));
+        const id = Number(interest?.id);
+        if (!Number.isSafeInteger(subject) || subject <= 0 || !Number.isSafeInteger(id) || id <= 0) {
+            throw new TaskError('豆瓣返回了缺少条目标识的记录，请核对数据。');
         }
-        if (l.tags.sort().toString() !== r.tags.sort().toString()) return false;
-        return true;
-    }
-
-    async processInterest(interest, version, type)
-    {
-        if (!interest || Object.keys(interest).length === 0) {
-            console.warn("Empty interest object received.");
-            return;
+        const previous = await this.storage.interest.get({subject});
+        const removed = removedSubject(interest, subject);
+        if (removed) {
+            // Keep the last readable subject and any stored interest fields
+            // omitted by a stub. The row flag carries the current availability.
+            const known = previous?.interest;
+            const details = typeof interest.subject === 'object' ? interest.subject : null;
+            interest = {...known, ...interest, subject: known?.subject ?? details ?? {id: subject}};
+        } else if (!String(interest.subject.title ?? '').trim()) {
+            // A changed response format is not evidence that a subject disappeared.
+            throw new TaskError('豆瓣返回了不完整的条目资料，请稍后重试。');
         }
-        let subjectId = parseInt(interest.subject.id)
-        let interestId = parseInt(interest.id);
-        let row = await this.storage.interest.get({ subject: subjectId });
-        if (row) {
-            let lastVersion = row.version;
-            let changed = false;
-            row.version = version;
-            if (row.id !== interestId) {
-                await this.storage.interest.delete(row.id);
-                row.id = interestId;
-                changed = true;
-            } else {
-                changed = !this.compareInterest(row.interest, interest);
+        if (this.incremental && previous?.id === id && this.compareInterest(previous.interest, interest)
+            && Boolean(previous.removedBySource) === removed
+            && previous.interest.create_time === interest.create_time
+            && previous.interest.subject?.title === interest.subject.title) {
+            this.step();
+            return false;
+        }
+        const row = {id, subject, type, version, status: interest.status, interest};
+        if (removed) row.removedBySource = true;
+        if (previous) {
+            row.history = previous.history || {};
+            if (previous.id !== id || !this.compareInterest(previous.interest, interest)) {
+                row.history[previous.version] = previous.interest;
             }
-            if (changed) {
-                !row.history && (row.history = {});
-                row.history[lastVersion] = row.interest;
-                row.status = interest.status;
-                row.interest = interest;
-            }
-        } else {
-            row = {
-                id: interestId,
-                subject: subjectId,
-                version: version,
-                type: type,
-                status: interest.status,
-                interest: interest,
-            };
+            if (previous.id !== id) await this.storage.interest.delete(previous.id);
         }
         await this.storage.interest.put(row);
         this.step();
+        return true;
+    }
+
+    async loadGroup(type, status) {
+        const url = new URL('https://m.douban.com/rexxar/api/v2/user/' + this.targetUser.id + '/interests');
+        url.search = new URLSearchParams({
+            type, status, ck: this.session.cookies.ck, count: PAGE_SIZE, for_mobile: 1
+        });
+        let start = 0;
+        let total;
+        let pages = 0;
+        const visited = new Set();
+        do {
+            url.searchParams.set('start', start);
+            const response = await this.fetch(url.href);
+            const page = response.ok && await response.json().catch(() => null);
+            if (!Array.isArray(page?.interests) || page.total == null
+                || !Number.isSafeInteger(Number(page.total)) || Number(page.total) < 0) {
+                throw new TaskError(`未能读取 ${type} / ${status} 的标记（HTTP ${response.status}）。请稍后再试。`);
+            }
+            if (start === 0) {
+                total = Number(page.total);
+                this.total += total;
+            }
+            if (page.interests.length === 0 && start < total) {
+                throw new TaskError('豆瓣返回了不完整的标记列表。');
+            }
+            let changed = false;
+            await this.storage.transaction('rw', this.storage.interest, async () => {
+                for (const interest of page.interests) {
+                    if (visited.has(interest?.id)) throw new TaskError('豆瓣重复返回同一页标记，已停止。');
+                    visited.add(interest?.id);
+                    if (await this.processInterest(interest, this.jobId, type)) changed = true;
+                }
+            });
+            // Some endpoints cap the page size below the requested limit.
+            start += page.interests.length;
+            // Recent updates are normally at the front. A full user-initiated
+            // backup is still needed to catch older edits behind stable pages.
+            if (this.incremental) {
+                if (!changed) break;
+                if (++pages >= 3 && start < total) {
+                    throw new TaskError('本次更新较多，请手动新建完整备份。');
+                }
+            }
+        } while (start < total);
     }
 
     async run() {
-        let version = this.jobId;
-        this.total = await this.getTotal();
-        if (this.total === 0) {
-            return;
-        }
-        await this.storage.table('version').put({table: 'interest', version: version, updated: Date.now()});
-
-        let baseURL = URL_INTERESTS
-            .replace('{ck}', this.session.cookies.ck)
-            .replace('{uid}', this.targetUser.id);
-
-        // for (let type of ['movie']) {
-        for (let type of ['game', 'music', 'book', 'movie', 'drama']) {
-            let urlWithType = baseURL.replace('{type}', type);
-
-            for (let status of ['mark', 'doing', 'done']) {
-                let urlWithStatus = urlWithType.replace('{status}', status);
-                let pageCount = 1;
-                for (let i = 0; i < pageCount; i ++) {
-                    let start = i * PAGE_SIZE;
-                    let urlToFetch = urlWithStatus
-                        .replace('{start}', start)
-                        .replace('{count}', PAGE_SIZE);
-                    let fetch = await this.fetch
-                    let response = await fetch(urlToFetch, {headers: {'X-Override-Referer': 'https://m.douban.com/mine/' + type}});
-                    if (response.status !== 200) {
-                        if (response.status === 500) {
-                            // try to fetch this page sliced
-                            for (let j = 0; j < PAGE_SIZE; j ++) {
-                                let startSliced = start + j;
-                                let urlToFetchSliced = urlWithStatus
-                                    .replace('{start}', startSliced)
-                                    .replace('{count}', 1);
-                                let fetch = await this.fetch
-                                let response = await fetch(urlToFetchSliced, {headers: {'X-Override-Referer': 'https://m.douban.com/mine/' + type}});
-                                if (response.status !== 200) {
-                                    // skip douban server error
-                                    continue;
-                                }
-                                let json = await response.json();
-                                for (let interest of json.interests) {
-                                    await this.processInterest(interest, version, type);
-                                }
-                                if (json.total === startSliced) {
-                                    continue;
-                                }
-                            }
-                        } else {
-                            throw new TaskError('豆瓣服务器返回错误: ' + response.status);
-                        }
-                        continue;
-                    }
-                    let json = await response.json();
-                    pageCount = Math.ceil(json.total / PAGE_SIZE);
-                    for (let interest of json.interests) {
-                        await this.processInterest(interest, version, type);
-                    }
-                }
+        this.total = 0;
+        for (const type of ['movie', 'music', 'book', 'game', 'drama']) {
+            for (const status of ['done', 'doing', 'mark']) {
+                if (type === 'drama' && status === 'doing') continue;
+                await this.loadGroup(type, status);
             }
         }
+        // Partial scans never mark untouched entries as obsolete.
+        if (!this.incremental) await this.storage.table('version').put({
+            table: 'interest', version: this.jobId, updated: Date.now()
+        });
         this.complete();
     }
 
     get name() {
-        return '书/影/音/游';
+        return '影/音/书/游/剧';
     }
 }

@@ -21,10 +21,10 @@ export default class Note extends Task {
     async run() {
         let version = this.jobId;
         this.total = this.targetUser.notes_count;
-        if (this.total == 0) {
+        if (this.total === 0) {
+            await this.storage.table('version').put({table: 'note', version: version, updated: Date.now()});
             return;
         }
-        await this.storage.table('version').put({table: 'note', version: version, updated: Date.now()});
 
         let baseURL = URL_NOTES
             .replace('{ck}', this.session.cookies.ck)
@@ -48,8 +48,10 @@ export default class Note extends Task {
                         !row.history && (row.history = {});
                         row.history[lastVersion] = row.note;
                         note.fulltext = await this.fetchNote(note.url);
-                        row.note = note;
+                    } else {
+                        note.fulltext = row.note.fulltext;
                     }
+                    row.note = note;
                 } else {
                     note.fulltext = await this.fetchNote(note.url);
                     row = {
@@ -58,10 +60,12 @@ export default class Note extends Task {
                         note: note,
                     }
                 }
+                if (note.fulltext === undefined) throw new TaskError('未能读取日记正文，已停止更新。');
                 await this.storage.note.put(row);
                 this.step();
             }
         }
+        await this.storage.table('version').put({table: 'note', version: version, updated: Date.now()});
         this.complete();
     }
 

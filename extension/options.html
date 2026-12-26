@@ -21,14 +21,31 @@
             padding: 1rem;
         }
 
-        .content .logs {
-            padding: 4px;
-            height: 20rem;
-            overflow: scroll;
+        .job .task-name {
+            width: 1%;
+            white-space: nowrap;
         }
-        .content .logs p {
-            margin: 0;
-            padding: 0;
+        .job .task-detail {
+            font-size: 0.85em;
+            white-space: normal;
+        }
+        .log-controls {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 0.75rem;
+            margin-bottom: 0.5rem;
+        }
+        .log-controls .log-count {
+            margin-right: auto;
+        }
+        .content .logs {
+            padding: 0.75rem;
+            max-height: 25rem;
+            overflow: auto;
+            overflow-wrap: anywhere;
+            white-space: pre-wrap;
+            line-height: 1.7;
         }
     </style>
 </head>
@@ -91,6 +108,7 @@
             <div class="columns">
                 <div class="column is-10">
                     <label>输出调试信息</label>
+                    <p class="help">在服务日志中增加每次请求的类型、状态码、耗时和豆邮分批保存详情。关闭后仍显示任务进度和异常。</p>
                 </div>
                 <div class="column">
                     <input type="checkbox" name="service.debug">
@@ -115,7 +133,7 @@
             <div class="columns">
                 <div class="column is-10">
                     <label>图片云存储 <a href="https://blog.doufen.org/posts/how-to-upload-images-to-cloudinary/" class="tag is-success">如何设置</a></label>
-                    <p class="help">允许将广播、日记、评论以及相册中的图片上传到 <a href="https://cloudinary.com/" target="_blank">Cloudinary</a> 云存储中。</p>
+                    <p class="help">仅在单独确认后将能确认公开的图片发送到指定的 <a href="https://cloudinary.com/" target="_blank" rel="noopener noreferrer">Cloudinary</a> 账号。图片可能保留位置等元数据，上传后可能公开访问。</p>
                 </div>
                 <div class="column">
                     <div class="field">
@@ -185,7 +203,7 @@
                         <span class="icon">
                             <i class="fas fa-play"></i>
                         </span>
-                        <label>开始</label>
+                        <label>继续</label>
                     </button>
                     <button class="button service-ctrl is-hidden" name="stop">
                         <span class="icon">
@@ -196,12 +214,25 @@
                     <button class="button service-ctrl is-loading is-hidden" name="loading">Loading</button>
                 </div>
             </div>
+            <p class="job-message" role="status"></p>
+            <div class="field">
+                <button class="button is-link is-hidden" id="watch">自动更新标记 JSON</button>
+                <button class="button is-hidden" id="end-watch">停止自动更新</button>
+                <p id="watch-status" role="status"></p>
+            </div>
+            <p><a href="backup.html" target="_blank" rel="noopener">浏览备份</a></p>
             <table class="table is-fullwidth">
                 <tbody class="job"></tbody>
             </table>
             <div class="content is-hidden" style="margin-top: 2rem;">
-                <p class="is-size-6">服务日志</p>
-                <pre class="logs is-size-7"></pre>
+                <div class="log-controls">
+                    <strong>服务日志</strong>
+                    <span class="log-count is-size-7"></span>
+                    <label class="checkbox is-size-7"><input type="checkbox" id="problems-only"> 只看异常</label>
+                    <button type="button" class="button is-small" id="copy-log">复制日志</button>
+                </div>
+                <pre class="logs is-size-7" role="log" aria-label="服务日志" tabindex="0"></pre>
+                <p class="help log-hint" role="status"></p>
             </div>
         </div>
 
@@ -213,7 +244,7 @@
                     <li>点击浏览器地址栏边上的「豆伴」图标；</li>
                     <li>选择「新建任务」菜单；</li>
                     <li>勾选所要备份的项目，点击「新建」按钮；</li>
-                    <li>等待备份完成。</li>
+                    <li>请保持服务页打开，等待备份完成。</li>
                 </ol>
                 <p>浏览备份：</p>
                 <ol>
@@ -225,11 +256,11 @@
                 <ol>
                     <li>
                         <p>备份过一次后，如果豆瓣上的内容被删除了，下次备份后数据还保留吗？</p>
-                        <blockquote>所有已备份的数据都不会因为多次备份而被清除。如果你发现有些备份项目背景为灰色，说明这个项目在豆瓣上被删除了。</blockquote>
+                        <blockquote>部分项目会保留历史记录。灰色背景表示本次未更新，无法据此判断内容已删除。需要独立保留当前版本时，请另存数据库 ZIP。</blockquote>
                     </li>
                     <li>
-                        <p>为什么备份豆邮时进度条不会前进？</p>
-                        <blockquote>因为无法方便地获取豆邮的总数，所以也无法显示当前进度。</blockquote>
+                        <p>豆邮的进度如何计算？</p>
+                        <blockquote>先逐页统计会话并去重，再显示已完成的会话数和总数。消息条数按本次实际保存的记录单独统计。读取失败的会话不会计入已完成，服务日志会标明会话序号和消息批次。</blockquote>
                     </li>
                     <li>
                         <p>为什么备份时某个项目的进度条没有走完就跳到下一个项目了？</p>
@@ -245,33 +276,12 @@
 
         <div class="container page-tab-content is-hidden" name="about">
             <div class="content">
-                <h2 class="title is-size-5">联系方式</h2>
-                <ul>
-                    <li>发现错误？<a href="https://github.com/doufen-org/tofu/issues" target="_blank">提交错误报告</a></li>
-                    <li>电子邮件：<a href="mailto:tofu@doufen.org">tofu@doufen.org</a></li>
-                    <li>关注社交账号：
-                        <a href="https://twitter.com/doufen-org" target="_blank">
-                            <span class="icon">
-                                <i class="fab fa-twitter"></i>
-                            </span>
-                        </a>
-                        <a href="https://github.com/doufen-org" target="_blank">
-                            <span class="icon">
-                                <i class="fab fa-github"></i>
-                            </span>
-                        </a>
-                        <a href="https://www.douban.com/people/doufen-org/" target="_blank">豆瓣</a>
-                    </li>
-                </ul>
-                <h2 class="title is-size-5">网站</h2>
-                <ul>
-                    <li>博客：<a href="https://blog.doufen.org/" target="_blank">https://blog.doufen.org/</a></li>
-                    <li>GitHub主页：<a href="https://github.com/doufen-org" target="_blank">https://github.com/doufen-org</a></li>
-                    <li>豆瓣主页：<a href="https://www.douban.com/people/doufen-org/" target="_blank">https://www.douban.com/people/doufen-org/</a></li>
-                </ul>
-                <h2 class="title is-size-5">支持</h2>
-                <p>Powered by <a href="https://doufen.org/" target="_blank">豆坟</a></p>
-                <p>使用前请仔细阅读我们的 <a href="https://blog.doufen.org/privacy-policy/" target="_blank">隐私权政策</a>。</p>
+                <h2 class="title is-size-5">豆伴（本地版）</h2>
+                <p>本扩展是基于 <a href="https://github.com/doufen-org/tofu" target="_blank" rel="noopener noreferrer">豆伴原项目</a> 独立维护的版本。反馈问题时请使用下载本版本的项目页面，切勿附上私人备份。</p>
+                <h2 class="title is-size-5">数据和隐私</h2>
+                <p>备份时使用当前浏览器的登录状态访问豆瓣。浏览记录时可能从豆瓣加载图片。备份保存在本机，常规设置可能随浏览器账号同步。</p>
+                <p>导出的文件未加密，可能包含私密内容。文件夹和数据库 ZIP 包含所有已备份账号的数据。请使用私人目录。</p>
+                <p>迁移会向当前登录的账号提交所选内容。单独确认图片上传后，公开图片会发送至指定的 Cloudinary 账号。普通备份无需开启这些功能。</p>
             </div>
         </div>
     </section>

@@ -1,7 +1,6 @@
 'use strict';
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
-import Storage  from "../storage.js";
 
 const PAGE_SIZE = 50;
 const URL_REVIEWS = 'https://m.douban.com/rexxar/api/v2/user/{uid}/reviews?type={type}&start={start}&count=50&ck={ck}&for_mobile=1';
@@ -22,9 +21,9 @@ export default class Review extends Task {
         let version = this.jobId;
         this.total = this.targetUser.reviews_count;
         if (this.total === 0) {
+            await this.storage.table('version').put({table: 'review', version: version, updated: Date.now()});
             return;
         }
-        await this.storage.table('version').put({table: 'review', version: version, updated: Date.now()});
 
         let baseURL = URL_REVIEWS
             .replace('{ck}', this.session.cookies.ck)
@@ -42,6 +41,8 @@ export default class Review extends Task {
                 pageCount = Math.ceil(json.total / PAGE_SIZE);
                 for (let review of json.reviews) {
                     let fulltext = await this.fetchReview(review.url);
+                    if (fulltext === undefined) throw new TaskError('未能读取评论正文，已停止更新。');
+                    review.fulltext = fulltext;
                     let row = await this.storage.review.get(parseInt(review.id));
                     if (row) {
                         let lastVersion = row.version;
@@ -49,11 +50,9 @@ export default class Review extends Task {
                         if (fulltext !== row.review.fulltext) {
                             !row.history && (row.history = {});
                             row.history[lastVersion] = row.review;
-                            review.fulltext = fulltext;
-                            row.review = review;
                         }
+                        row.review = review;
                     } else {
-                        review.fulltext = fulltext;
                         row = {
                             id: parseInt(review.id),
                             version: version,
@@ -66,6 +65,7 @@ export default class Review extends Task {
                 }
             }
         }
+        await this.storage.table('version').put({table: 'review', version: version, updated: Date.now()});
         this.complete();
     }
 

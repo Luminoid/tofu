@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="zh-CN">
 
 <head>
     <meta charset="UTF-8">
@@ -12,13 +12,15 @@
         }
 
         .menu {
-            min-width: 10rem;
+            min-width: 12rem;
             font-size: 1rem;
             padding: 0;
             margin: 0;
         }
 
         .menu-item {
+            display: block;
+            text-decoration: none;
             padding: 0.5rem 0.75rem;
             cursor: pointer;
             color: darkcyan;
@@ -34,9 +36,18 @@
             color: gainsboro;
         }
 
-        .menu-item:hover {
+        .menu-item:hover, .menu-item:focus-visible {
             background-color: dodgerblue;
             color: white;
+        }
+
+        #popup-backup-status {
+            margin: 0;
+            padding: .5rem .75rem;
+            font-size: .875rem;
+            line-height: 1.5;
+            color: #674b03;
+            background-color: #fff6db;
         }
 
         .menu-item>label {
@@ -85,18 +96,20 @@
         <label>浏览备份</label>
     </div>
     <div class="menu-separator">-</div>
-    <div class="menu-item" name="Start" disabled>
-        <span class="icon">
-            <i class="fas fa-play"></i>
-        </span>
-        <label>开始</label>
+    <div class="menu-item" name="Service">
+        <span class="icon"><i class="fas fa-tasks"></i></span>
+        <label>查看任务进度</label>
     </div>
-    <div class="menu-item" name="Stop" disabled>
-        <span class="icon">
-            <i class="fas fa-stop"></i>
-        </span>
-        <label>停止</label>
-    </div>
+    <div class="menu-separator">-</div>
+    <p id="popup-backup-status" hidden>尚未确认最新的文件夹备份，更新或卸载前请先保存。</p>
+    <a class="menu-item" id="popup-update" href="backup.html#update" target="_blank" rel="noopener">
+        <span class="icon"><i class="fas fa-shield-alt"></i></span>
+        更新前检查
+    </a>
+    <a class="menu-item" id="popup-restore" href="backup.html#restore" target="_blank" rel="noopener">
+        <span class="icon"><i class="fas fa-folder-open"></i></span>
+        恢复已有备份
+    </a>
     <div class="menu-separator">-</div>
     <div class="menu-item" name="Settings">
         <span class="icon">

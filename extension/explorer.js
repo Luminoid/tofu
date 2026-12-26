@@ -3,6 +3,8 @@ import TabPanel from './ui/tab.js';
 import Paginator from './ui/paginator.js';
 import Storage from './storage.js';
 import Service from "./service.js";
+import {appendStatusImages, mediaURL, messageContent} from './ui/BackupContent.js';
+import {isPublic} from './tasks/migrate/outbound.js';
 
 
 const PAGE_SIZE = 50;
@@ -272,20 +274,25 @@ class Status extends Panel {
             total = await storage.local.status.count();
         }
         storage.local.close();
-        for (let {status, comments} of collection) {
+        for (const {status, id} of collection) {
             let $status = $(TEMPLATE_STATUS);
-            $status.find('.avatar>img').attr('src', status.author.avatar);
-            $status.find('.author.name').text(status.author.name);
-            $status.find('.author.uid').text('@' + status.author.uid);
-            $status.find('.activity').text(status.activity + "：");
+            if (!status?.author || status.hidden || status.deleted) {
+                $status.find('.text').text(status?.msg || status?.text || '广播 ' + id + ' 暂无正文');
+                $status.appendTo(this.container);
+                continue;
+            }
+            $status.find('.avatar>img').attr('src', mediaURL(status.author.avatar));
+            $status.find('.author.name').text(status.author.name || '');
+            $status.find('.author.uid').text(status.author.uid ? '@' + status.author.uid : '');
+            $status.find('.activity').text(status.activity || '');
             $status.find('.created').text(status.create_time);
             if (status.parent_status) {
                 let parentStatus = status.parent_status;
                 let $statusText = $status.find('.text');
                 $statusText.append($('<span>').text(status.text))
                     .append('<span class="icon"><i class="fas fa-retweet"></i></span>');
-                if (parentStatus.deleted) {
-                    $statusText.append(parentStatus.msg);
+                if (parentStatus.deleted || parentStatus.hidden || !parentStatus.author) {
+                    $statusText.append($('<span>').text(parentStatus.msg || '原广播暂不可用'));
                 } else {
                     $statusText.append($(`<a>`).text(parentStatus.author.name).attr('href', parentStatus.author.url))
                         .append(': ')
@@ -295,18 +302,7 @@ class Status extends Panel {
                 $status.find('.text').text(status.text);
             }
             $status.find('.status-url').attr('href', status.sharing_url);
-            if (status.images && status.images.length > 0) {
-                let $images = $status.find('.images').removeClass('is-hidden');
-                status.images.forEach(image => {
-                    $images.append(`\
-<div class="column is-one-third">
-  <figure class="image preview is-128x128">
-    <img src="${image.normal.url}" data-src="${image.large.url}">
-  </figure>
-</div>`
-                    );
-                });
-            }
+            appendStatusImages($status.find('.images')[0], status.images);
             $status.find('.likes').text(status.like_count);
             $status.find('.reshares').text(status.reshares_count);
             $status.find('.comments').text(status.comments_count);
@@ -316,8 +312,8 @@ class Status extends Panel {
                 if (card.card_style == 'obsolete') {
                     $card.find('.subtitle').text(card.obsolete_msg);
                 } else {
-                    if (card.image) {
-                        $card.find('.image>img').attr('src', card.image.normal.url);
+                    if (card.image?.normal?.url) {
+                        $card.find('.image>img').attr('src', mediaURL(card.image.normal.url));
                     }
                     let $title = $card.find('.title>a');
                     $title.text(card.title ? card.title : `${card.owner_name} ${card.activity}:`);
@@ -336,36 +332,25 @@ class Status extends Panel {
                 let $resharedStatus;
                 let resharedStatus = status.reshared_status;
                 let $container = $status.find('.reshared-status').removeClass('is-hidden');
-                if (resharedStatus.deleted || resharedStatus.hidden) {
-                    $resharedStatus = $(`<article class="box">${resharedStatus.msg}</article>`);
+                if (resharedStatus.deleted || resharedStatus.hidden || !resharedStatus.author) {
+                    $resharedStatus = $('<article class="box"></article>').text(resharedStatus.msg || '原广播暂不可用');
                 } else {
                     $resharedStatus = $(TEMPLATE_RESHARED_STATUS);
-                    $resharedStatus.find('.avatar>img').attr('src', resharedStatus.author.avatar);
+                    $resharedStatus.find('.avatar>img').attr('src', mediaURL(resharedStatus.author.avatar));
                     $resharedStatus.find('.author.name').text(resharedStatus.author.name);
                     $resharedStatus.find('.author.uid').text('@' + resharedStatus.author.uid);
                     $resharedStatus.find('.activity').text(resharedStatus.activity + "：");
                     $resharedStatus.find('.created').text(resharedStatus.create_time);
                     $resharedStatus.find('.text').text(resharedStatus.text);
-                    if (resharedStatus.images && resharedStatus.images.length > 0) {
-                        let $images = $resharedStatus.find('.images').removeClass('is-hidden');
-                        resharedStatus.images.forEach(image => {
-                            $images.append(`\
-<div class="column is-one-third">
-    <figure class="image preview is-128x128">
-    <img src="${image.normal.url}" data-src="${image.large.url}">
-    </figure>
-</div>`
-                            );
-                        });
-                    }
+                    appendStatusImages($resharedStatus.find('.images')[0], resharedStatus.images);
                     if (resharedStatus.card) {
                         let $card = $resharedStatus.find('.card').removeClass('is-hidden');
                         let card = resharedStatus.card;
                         if (card.card_style == 'obsolete') {
                             $card.find('.subtitle').text(card.obsolete_msg);
                         } else {
-                            if (card.image) {
-                                $card.find('.image>img').attr('src', card.image.normal.url);
+                            if (card.image?.normal?.url) {
+                                $card.find('.image>img').attr('src', mediaURL(card.image.normal.url));
                             }
                             let $title = $card.find('.title>a');
                             $title.text(card.title);
@@ -453,13 +438,14 @@ class Interest extends SegmentsPanel {
                 .count();
         }
         storage.local.close();
-        for (let {interest, version} of collection) {
+        for (let {interest, version, removedBySource} of collection) {
             let $interest = $(TEMPLATE_INTEREST);
             let subject = interest.subject;
-            $interest.find('.subject-cover img').attr('src', subject.pic.normal);
-            $interest.find('.title').text(subject.title);
+            $interest.find('.subject-cover img').attr('src', subject.pic?.normal || '');
+            const title = subject.title || subject.id;
+            $interest.find('.title').text(removedBySource ? `${title}（来源已移除）` : title);
             $interest.find('.subject-url').attr('href', subject.url);
-            if (interest.subject.null_rating_reason) {
+            if (interest.subject.null_rating_reason || !subject.rating) {
                 $interest.find('.rating').text(subject.null_rating_reason);
             } else {
                 $interest.find('.rating-value').text(subject.rating.value.toFixed(1));
@@ -565,7 +551,7 @@ class Review extends SegmentsPanel {
         storage.local.close();
         for (let {id, version, review} of collection) {
             let $review = $(TEMPLATE_REVIEW);
-            $review.find('.subject-cover img').attr('src', review.subject.pic.normal);
+            $review.find('.subject-cover img').attr('src', review.subject.pic?.normal || '');
             $review.find('.subject-url').attr('href', review.subject.url);
             $review.find('.title').text(review.subject.title);
             $review.find('.review-title').text(review.title).click(async event => {
@@ -785,7 +771,7 @@ class Annotation extends Panel {
             let $annotation;
             if (subject) {
                 $annotation = $(TEMPLATE_SUBJECT_ANNOTATION);
-                $annotation.find('.subject-cover img').attr('src', subject.pic.normal);
+                $annotation.find('.subject-cover img').attr('src', subject.pic?.normal || '');
                 $annotation.find('.subject-url').attr('href', subject.url);
                 $annotation.find('.title').text(subject.title);
                 $annotation.find('.subtitle').text(subject.card_subtitle);
@@ -860,14 +846,7 @@ class PhotoAlbum extends Panel {
     async load(total) {
         let storage = this.storage;
         storage.local.open();
-        let versionInfo = await storage.local.table('version').get({
-            table: 'photo',
-        });
-        if (!versionInfo) {
-            storage.local.close();
-            return 0;
-        }
-        let currentVersion = versionInfo.version;
+        const currentVersion = (await storage.local.table('version').get('photo'))?.version || 0;
         let collection = await storage.local.album
             .offset(this.pageSize * (this.page - 1)).limit(this.pageSize)
             .reverse()
@@ -906,14 +885,7 @@ class Photo extends Panel {
         let albumId = this.album;
         let storage = this.storage;
         storage.local.open();
-        let versionInfo = await storage.local.table('version').get({
-            table: 'photo',
-        });
-        if (!versionInfo) {
-            storage.local.close();
-            return 0;
-        }
-        let currentVersion = versionInfo.version;
+        const currentVersion = (await storage.local.table('version').get('photo'))?.version || 0;
         let collection = await storage.local.photo
             .where({album: albumId})
             .offset(this.pageSize * (this.page - 1)).limit(this.pageSize)
@@ -1174,7 +1146,7 @@ class DoumailContact extends Panel {
         storage.local.close();
         for (let {id, contact, abstract, time, url} of collection) {
             let $contact = $(TEMPLATE_DOUMAIL_CONTACT);
-            contact.avatar && $contact.find('.avatar img').attr('src', contact.avatar);
+            if (contact.avatar) $contact.find('.avatar img').attr('src', mediaURL(contact.avatar));
             $contact.find('.doumail-url').attr('href', url).click(async event => {
                 event.preventDefault();
                 await this.showDoumail(id);
@@ -1227,11 +1199,11 @@ class Doumail extends Panel {
         storage.local.close();
         for (let mail of collection) {
             let $mail = $(TEMPLATE_DOUMAIL);
-            $mail.find('.avatar img').attr('src', mail.sender.avatar);
+            $mail.find('.avatar img').attr('src', mediaURL(mail.sender?.avatar));
             $mail.find('.datetime').text(mail.datetime);
-            $mail.find('.sender').text(mail.sender.name);
-            $mail.find('.content').html(mail.content);
-            $mail.find('.sender-url').attr('href', mail.sender.url);
+            $mail.find('.sender').text(mail.sender?.name || '');
+            $mail.find('.content')[0].append(messageContent(mail.content));
+            $mail.find('.sender-url').attr('href', mediaURL(mail.sender?.url));
             $mail.appendTo(this.container);
         }
         return total;
@@ -1549,9 +1521,9 @@ class Exporter {
                         subject.url,
                         create_time,
                         rating ? rating.value : '',
-                        tags.toString(),
+                        (tags || []).toString(),
                         comment,
-                        is_private ? "private" : "public"
+                        is_private ? 'private' : isPublic(row.interest) ? 'public' : 'unknown'
                     ]);
                 });
                 let worksheet = XLSX.utils.aoa_to_sheet(data);
@@ -1622,23 +1594,22 @@ class Exporter {
 
     async exportStatus(storage) {
         let formatStatus = (status) => {
-            if (status.deleted || status.hidden) {
-                return status.msg;
+            if (!status || status.deleted || status.hidden) {
+                return status?.msg || '广播暂不可用';
             }
-            let text = `${status.author.name}(@${status.author.uid})`;
+            const author = status.author;
+            let text = author?.name || '';
+            if (author?.uid) text += `(@${author.uid})`;
             if (status.activity) {
                 text += ` ${status.activity}`;
             }
-            text += `: ${status.text}`;
+            if (status.text) text += (text ? ': ' : '') + status.text;
             if (status.card) {
                 text += `[推荐]:《${status.card.title}》(${status.card.url})`;
             }
-            if (status.images && status.images.length > 0) {
-                let images = [];
-                status.images.forEach(image => {
-                    images.push(image.large.url);
-                });
-                text += ` ${images}`;
+            if (Array.isArray(status.images)) {
+                const images = status.images.map(image => image?.large?.url || image?.normal?.url).filter(Boolean);
+                if (images.length) text += ' ' + images.join(', ');
             }
             if (status.parent_status) {
                 text += `//${formatStatus(status.parent_status)}...`;
@@ -1646,7 +1617,7 @@ class Exporter {
             if (status.reshared_status) {
                 text += `//${formatStatus(status.reshared_status)}`;
             }
-            return text;
+            return text || status.msg || '广播暂不可用';
         };
 
         let collection = await storage.local.status
@@ -1658,11 +1629,11 @@ class Exporter {
                 sharing_url,
                 create_time,
                 topic,
-            } = row.status;
+            } = row.status || {};
             data.push([
                 create_time,
                 sharing_url,
-                formatStatus(row.status),
+                formatStatus(row.status) || String(row.id),
                 topic ? [topic.title, topic.url].toString() : '',
             ]);
         });
@@ -1807,7 +1778,7 @@ class Exporter {
             let doumails = storage.local.doumail.where({contact: id});
             await doumails.each(doumail => {
                 let {content, sender, datetime} = doumail;
-                data.push([null, null, sender.name, datetime, content]);
+                data.push([null, null, sender?.name || '', datetime, content]);
             });
         }
         let worksheet = XLSX.utils.aoa_to_sheet(data);
@@ -1922,7 +1893,7 @@ class MigrateModal {
         modal.element.querySelectorAll('.cancel').forEach(item => {
             item.addEventListener('click', () => modal.close());
         });
-        $('.button[name="migrate"]').click(() => modal.open());
+        $('a.button[name="migrate"]').click(() => modal.open());
 
         modal.element.querySelector('.select-all').addEventListener('change', event => {
             modal.element.querySelectorAll('input[name="task"]').forEach(item => {
@@ -1932,12 +1903,16 @@ class MigrateModal {
             });
         });
 
-        modal.element.querySelector('.button[name="migrate"]').addEventListener('click', async () => {
+        modal.element.querySelector('.button[name="migrate"]').addEventListener('click', async event => {
             let localUserId = parseInt(location.search.substr(1));
-            let job = await modal.createJob(localUserId);
-            if (job) {
-                modal.close();
-                window.open(chrome.runtime.getURL('options.html#service'));
+            const button = event.currentTarget;
+            button.disabled = true;
+            try {
+                if (await modal.createJob(localUserId)) location.href = chrome.runtime.getURL('options.html#service');
+            } catch {
+                alert('无法启动迁移，请先检查当前任务。');
+            } finally {
+                button.disabled = false;
             }
         });
 
@@ -1980,9 +1955,11 @@ MigrateModal.init();
 
 document.querySelector('.button[name="upload"]').addEventListener('click', async () => {
     let localUserId = parseInt(location.search.substr(1));
-    const service = await Service.getInstance();
-    let job = await service.createJob(localUserId, null, [{name: 'files'}], true);
-    if (job) {
-        window.open(chrome.runtime.getURL('options.html#service'));
+    try {
+        const service = await Service.getInstance();
+        await service.createJob(localUserId, null, [{name: 'files'}], true);
+        location.href = chrome.runtime.getURL('options.html#service');
+    } catch {
+        alert('无法启动图片上传，请先检查当前任务。');
     }
 });

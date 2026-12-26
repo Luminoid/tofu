@@ -1,51 +1,53 @@
-'use strict';
-
-import Service from './service.js';
-import TaskModal from "./service.js";
-
-console.log("background.js")
-
-//修改header，避免400
-chrome.runtime.onInstalled.addListener(() => {
+// Tasks require a DOM and run in the visible service tab. Limit the existing
+// mobile API rule to requests initiated by this extension.
+chrome.runtime.onInstalled.addListener(details => {
     chrome.declarativeNetRequest.updateDynamicRules({
-        addRules: [
-            {
-                "id": 1,
-                "priority": 1,
-                "action": {
-                    "type": "modifyHeaders",
-                    "requestHeaders": [
-                        {
-                            "header": "Referer",
-                            "operation": "set",
-                            "value": "https://m.douban.com/"
-                        }
-                    ]
-                },
-                "condition": {
-                    "urlFilter": "*://*.douban.com/*",
-                    "resourceTypes": ["xmlhttprequest"]
-                }
+        removeRuleIds: [1],
+        addRules: [{
+            id: 1,
+            priority: 1,
+            action: {
+                type: 'modifyHeaders',
+                requestHeaders: [{header: 'Referer', operation: 'set', value: 'https://m.douban.com/'}]
+            },
+            condition: {
+                initiatorDomains: [chrome.runtime.id],
+                urlFilter: '|https://m.douban.com/rexxar/api/',
+                resourceTypes: ['xmlhttprequest']
             }
-        ],
-        removeRuleIds: [1]
+        }]
     });
-
-    console.log("修改请求头规则已更新");
-});
-
-let service;
-
-chrome.runtime.onInstalled.addListener(async () => {
-    service = await Service.getInstance();
-    // Service.startup()
-});
-
-// 在适当的时候保存状态
-chrome.runtime.onSuspend.addListener(async () => {
-    if (!service) {
-        service = await Service.getInstance();
+    if (details?.reason === 'install') {
+        return chrome.tabs.create({url: chrome.runtime.getURL('backup.html#restore')});
     }
-    console.log("onSuspend")
-    await service.saveState();
+});
+
+// The worker has no access to the backup folder. A cached summary drives
+// the badge, and the visible page verifies files before a manual reload.
+function needsBackup(status) {
+    return status?.state !== 'current' && status?.hasData !== false;
+}
+
+function updateBadge(warn) {
+    return chrome.action?.setBadgeText({text: warn ? '!' : ''});
+}
+
+async function notifyUpdate() {
+    const status = (await chrome.storage.local?.get('folderBackupStatus'))?.folderBackupStatus;
+    const previous = (await chrome.storage.session?.get('folderUpdatePending'))?.folderUpdatePending;
+    await chrome.storage.session?.set({folderUpdatePending: true});
+    await updateBadge(needsBackup(status));
+    if (previous || !status || !needsBackup(status)) return;
+    const url = chrome.runtime.getURL('backup.html#update');
+    const tabs = await chrome.runtime.getContexts?.({contextTypes: ['TAB']});
+    if (!tabs?.some(tab => tab.documentUrl === url)) await chrome.tabs.create({url, active: false});
+}
+
+chrome.runtime.onUpdateAvailable?.addListener(() => notifyUpdate().catch(() => updateBadge(true)));
+
+chrome.storage.local?.onChanged?.addListener(changes => {
+    if (!changes.folderBackupStatus) return;
+    return chrome.storage.session?.get('folderUpdatePending').then(({folderUpdatePending}) => {
+        if (folderUpdatePending) return updateBadge(needsBackup(changes.folderBackupStatus.newValue));
+    }).catch(() => {});
 });
