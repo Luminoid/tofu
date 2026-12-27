@@ -56,7 +56,7 @@ export function withoutCredentials(key, value) {
     return confidential.has(key) ? undefined : value;
 }
 
-function validateRows(table, rows) {
+export function validateRows(table, rows) {
     if (!Array.isArray(rows)) throw new Error(invalid);
     for (const row of rows) {
         if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error(invalid);

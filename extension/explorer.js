@@ -3,7 +3,7 @@ import TabPanel from './ui/tab.js';
 import Paginator from './ui/paginator.js';
 import Storage from './storage.js';
 import Service from "./service.js";
-import {appendStatusImages, mediaURL, messageContent} from './ui/BackupContent.js';
+import {appendStatusImages, mediaURL, messageContent, webLink} from './ui/BackupContent.js';
 import {isPublic} from './tasks/migrate/outbound.js';
 
 
@@ -338,8 +338,8 @@ class Status extends Panel {
                     $resharedStatus = $(TEMPLATE_RESHARED_STATUS);
                     $resharedStatus.find('.avatar>img').attr('src', mediaURL(resharedStatus.author.avatar));
                     $resharedStatus.find('.author.name').text(resharedStatus.author.name);
-                    $resharedStatus.find('.author.uid').text('@' + resharedStatus.author.uid);
-                    $resharedStatus.find('.activity').text(resharedStatus.activity + "：");
+                    $resharedStatus.find('.author.uid').text(resharedStatus.author.uid ? '@' + resharedStatus.author.uid : '');
+                    $resharedStatus.find('.activity').text(resharedStatus.activity ? resharedStatus.activity + '：' : '');
                     $resharedStatus.find('.created').text(resharedStatus.create_time);
                     $resharedStatus.find('.text').text(resharedStatus.text);
                     appendStatusImages($resharedStatus.find('.images')[0], resharedStatus.images);
@@ -741,7 +741,7 @@ class Annotation extends Panel {
         container.innerHTML = '';
         let $article = $(TEMPLATE_ARTICLE);
         $article.find('.title').text(annotation.title);
-        $article.find('.content').html(annotation.fulltext);
+        $article.find('.content')[0].append(messageContent(annotation.fulltext));
         $article.appendTo(container);
         MinorModal.show();
     }
@@ -749,14 +749,7 @@ class Annotation extends Panel {
     async load(total) {
         let storage = this.storage;
         storage.local.open();
-        let versionInfo = await storage.local.table('version').get({
-            table: 'annotation',
-        });
-        if (!versionInfo) {
-            storage.local.close();
-            return 0;
-        }
-        let currentVersion = versionInfo.version;
+        const currentVersion = (await storage.local.table('version').get('annotation'))?.version || 0;
         let collection = await storage.local.annotation
             .offset(this.pageSize * (this.page - 1)).limit(this.pageSize)
             .reverse()
@@ -771,12 +764,12 @@ class Annotation extends Panel {
             let $annotation;
             if (subject) {
                 $annotation = $(TEMPLATE_SUBJECT_ANNOTATION);
-                $annotation.find('.subject-cover img').attr('src', subject.pic?.normal || '');
-                $annotation.find('.subject-url').attr('href', subject.url);
+                $annotation.find('.subject-cover img').attr('src', mediaURL(subject.pic?.normal) || null);
+                $annotation.find('.subject-url').attr('href', webLink(subject.url)?.href || null);
                 $annotation.find('.title').text(subject.title);
                 $annotation.find('.subtitle').text(subject.card_subtitle);
-                if (subject.null_rating_reason) {
-                    $annotation.find('.rating').text(subject.null_rating_reason);
+                if (subject.null_rating_reason || !Number.isFinite(subject.rating?.value)) {
+                    $annotation.find('.rating').text(subject.null_rating_reason || '');
                 } else {
                     $annotation.find('.rating-value').text(subject.rating.value.toFixed(1));
                     $annotation.find('.rating-count').text(subject.rating.count);
@@ -784,12 +777,12 @@ class Annotation extends Panel {
             } else {
                 $annotation = $(TEMPLATE_ANNOTATION);
             }
-            $annotation.find('.annotation-title').text(annotation.title).click(async event => {
+            $annotation.find('.annotation-title').text(annotation.title || '读书笔记').click(async event => {
                 event.preventDefault();
                 await this.showAnnotation(id, currentVersion);
                 return false;
             });
-            $annotation.find('.annotation-url').attr('href', annotation.url);
+            $annotation.find('.annotation-url').attr('href', webLink(annotation.url)?.href || null);
             $annotation.find('.create-time').text(annotation.create_time);
             if (annotation.rating) {
                 $annotation.find('.my-rating').text(annotation.rating.value);
@@ -798,8 +791,8 @@ class Annotation extends Panel {
             }
             $annotation.find('.chapter').text(annotation.chapter);
             $annotation.find('.page').text(annotation.page);
-            $annotation.find('.comments').text(annotation.comments_count + ' 回应');
-            $annotation.find('.reads').text(annotation.read_count + ' 阅读');
+            $annotation.find('.comments').text(annotation.comments_count == null ? '' : annotation.comments_count + ' 回应');
+            $annotation.find('.reads').text(annotation.read_count == null ? '' : annotation.read_count + ' 阅读');
             $annotation.find('.abstract').text(annotation.abstract);
             version < currentVersion && $annotation.addClass('is-obsolete');
             $annotation.appendTo(this.container);
@@ -1276,13 +1269,13 @@ class Doulist extends SegmentsPanel {
         storage.local.close();
         for (let {id, doulist} of collection) {
             let $doulist = $(TEMPLATE_DOULIST);
-            $doulist.find('.cover img').attr('src', doulist.cover_url);
-            $doulist.find('.title').text(doulist.title).attr('href', doulist.url).click(async event => {
+            $doulist.find('.cover img').attr('src', mediaURL(doulist.cover_url) || null);
+            $doulist.find('.title').text(doulist.title || '豆列').attr('href', webLink(doulist.url)?.href || null).click(async event => {
                 event.preventDefault();
                 await this.showDoulist(id);
                 return false;
             });
-            $doulist.find('.author').text(doulist.owner.name).attr('href', doulist.owner.url);
+            $doulist.find('.author').text(doulist.owner?.name || '').attr('href', webLink(doulist.owner?.url)?.href || null);
             $doulist.find('.create-time').text(doulist.create_time);
             doulist.is_private && $doulist.find('.is-private').removeClass('is-hidden');
             $doulist.find('.update-time').text(doulist.update_time);
@@ -1340,23 +1333,18 @@ class DoulistItem extends Panel {
         storage.local.close();
         for (let {item} of collection) {
             let $item = $(TEMPLATE_DOULIST_ITEM);
-            item.picture && $item.find('.picture>img').attr('src', item.picture)
+            const picture = mediaURL(item.picture);
+            picture && $item.find('.picture>img').attr('src', picture)
                 .parents('.media-left').removeClass('is-hidden');
-            $item.find('.title').text(item.title).attr('href', item.url);
+            $item.find('.title').text(item.title || '').attr('href', webLink(item.url)?.href || null);
             $item.find('.abstract').text(item.abstract);
             $item.find('.source').text(item.source);
             item.comment && $item.find('.comment').text(item.comment).removeClass('is-hidden');
-            if (item.extra.status) {
-                $item.find('.status-text').text(item.extra.status.text);
-                let $images = $item.find('.status-images').removeClass('is-hidden');
-                for (let src of item.extra.status.images) {
-                    $images.append(`\
-<div class="column is-one-quarter">
-  <figure class="image preview is-128x128">
-    <img src="${src}" data-src="${src}" style="overflow: hidden;">
-  </figure>
-</div>`
-                    )
+            const status = item.extra?.status;
+            if (status) {
+                $item.find('.status-text').text(status.text || '');
+                if (Array.isArray(status.images)) {
+                    appendStatusImages($item.find('.status-images')[0], status.images.map(url => ({normal: {url}})));
                 }
             }
             $item.appendTo(this.container);

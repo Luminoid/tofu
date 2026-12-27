@@ -8,7 +8,8 @@ import {extname, join} from 'node:path';
 import {once} from 'node:events';
 
 const root = new URL('../extension/', import.meta.url);
-const fixtures = new Map(['/fixture.js', '/blocklist.js', '/status.js', '/doumail.js', '/folder.js', '/auto-folder.js', '/photo.js', '/safety.js']
+const fixtures = new Map(['/fixture.js', '/blocklist.js', '/status.js', '/doumail.js', '/folder.js', '/auto-folder.js',
+    '/photo.js', '/safety.js', '/annotation.js', '/doulist.js', '/coverage.js', '/statusMarkup.js', '/merge.js']
     .map(route => [route, new URL('.' + route, import.meta.url)]));
 const chrome = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const profile = await mkdtemp(join(tmpdir(), 'tofu-test-'));
@@ -55,7 +56,7 @@ child.once('error', reject);
 child.once('exit', () => reject(new Error('Browser closed before completing test')));
 try {
     await promise;
-    console.log('Passed backup form, service handoff, IndexedDB, ZIP, scheduled refresh, JSON export, blocklist rollback, status recovery, Doumail counts, diagnostics, retry and folder recovery');
+    console.log('Passed backup form, service handoff, IndexedDB, ZIP, scheduled refresh, JSON export, blocklist rollback, broadcasts, mail, albums, annotations, lists, retry, folder recovery and merge');
 } finally {
     clearTimeout(timer);
     server.close();

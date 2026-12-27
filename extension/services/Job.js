@@ -4,6 +4,8 @@ import Storage from '../storage.js';
 import {beginLibraryChange, libraryChanged} from './FolderBackup.js';
 
 const outboundSources = new Set(['interest', 'photo', 'status', 'annotation', 'review', 'note', 'blacklist', 'following']);
+const partialResults = new Set(['statusIncomplete', 'photoIncomplete', 'mailIncomplete', 'mailContact',
+    'annotationIncomplete', 'doulistIncomplete']);
 
 export async function getUserInfo(request, ck, uid) {
     const url = new URL('https://m.douban.com/rexxar/api/v2/user/' + encodeURIComponent(uid));
@@ -47,6 +49,7 @@ export default class Job {
         this.service = service;
         this.job = job;
         this.tasks = tasks;
+        this.readOnly = !job.tasks.some(name => name === 'files' || name.startsWith('migrate/'));
     }
 
     async run() {
@@ -102,12 +105,13 @@ export default class Job {
                 try {
                     await this.runTask(entry, request, jobId, session, storage, targetUser, incremental);
                 } catch (error) {
-                    // A short timeline must not prevent backing up the inbox.
-                    // Authentication, request, storage and stop errors still
-                    // interrupt immediately. Never advance to a write action.
+                    // Only explicit, recoverable gaps may advance a read-only job.
+                    // Never continue after a login, network, storage or stop error.
                     const details = TaskError.diagnostic(error);
-                    if (!['statusIncomplete', 'photoIncomplete', 'mailIncomplete', 'mailContact'].includes(details.code)
-                        || job.tasks.some(name => name === 'files' || name.startsWith('migrate/'))) throw error;
+                    if (!partialResults.has(details.code) || !this.readOnly) throw error;
+                    // Persist successfully committed records even if this is the
+                    // last task. Its version remains unconfirmed until a full run.
+                    service.reportFolder(job, await libraryChanged(storage.userId, incremental ? entry.name : null));
                     incomplete.push(entry.task.name + '，' + error.message);
                     service.incompleteTask(job, details);
                     await service.save(job);
@@ -125,9 +129,10 @@ export default class Job {
         await service.checkStop(job);
         task.init(request, service.logger, jobId, session, storage.local, user, !!job.targetUserId);
         task.incremental = !!job.incremental;
+        if (name === 'status') task.allowSingleGap = this.readOnly;
         // The inbox has to be scanned before the conversation count is known.
         if (name === 'doumail') task.total = task.discovered = task.messages = 0;
-        if (name === 'status') task.total = 0;
+        if (['status', 'doulist', 'photo', 'annotation'].includes(name)) task.total = 0;
         job.activeTask = task.name;
         job.message = '正在处理「' + task.name + '」，请保持此服务页打开。';
         service.startTask(job, name);
@@ -140,6 +145,11 @@ export default class Job {
             const pending = protectsOutbound && await versions.get(name);
             if (pending && !pending.pending) await versions.update(name, {pending: true});
             await task.run();
+            // A partial scan may return with its previous version pending.
+            // Bind confirmation to this full job, never to an earlier one.
+            if (protectsOutbound && !job.incremental && (await versions.get(name))?.version === jobId) {
+                await versions.update(name, {verifiedMergeVersion: jobId});
+            }
             // Full scans publish their own version. A successful incremental
             // scan can clear only the marker that it created itself.
             if (job.incremental && pending && !pending.pending) await versions.update(name, {pending: false});

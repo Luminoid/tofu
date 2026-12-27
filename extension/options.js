@@ -1,5 +1,5 @@
 import Settings from './settings.js';
-import Service, {isDiagnosticProblem, SERVICE_SETTINGS} from './service.js';
+import Service, {diagnosticEntries, isDiagnosticProblem, SERVICE_SETTINGS} from './service.js';
 import {TASK_FILES_SETTINGS} from './tasks/files.js';
 import Notification from './ui/notification.js';
 import TabPanel from './ui/tab.js';
@@ -195,12 +195,34 @@ const diagnosticLabels = {
     runtime: '运行错误', task: '任务未完成', stopped: '已停止', interrupted: '已中断',
     info: '操作完成', warning: '操作未成功，请检查当前项目',
     photoIncomplete: '相册读取不完整，请核对后重试', outboundSkipped: '已跳过不符合条件的项目',
+    photoFallback: '相册列表与主页不符，正在从个人相册网页补查',
+    photoListInvalid: '相册接口未返回可核对的列表',
+    photoMetadata: '相册编号、链接或照片数量异常',
+    photoCountMismatch: '相册或照片数量未能核对',
+    annotationFallback: '正在从读书笔记网页核对记录',
+    annotationPages: '笔记页码核对结果',
+    annotationIncomplete: '未能读完笔记，已保留本地记录',
+    doulistFallback: '豆列接口未能确认数量，正在核对个人豆列页',
+    doulistRedirect: '豆列页面跳转到无法确认的地址，已跳过该页',
+    doulistOwned: '创建的豆列', doulistFollowing: '收藏的豆列',
+    doulistPage: '正在读取豆列条目', doulistSaved: '豆列已保存', doulistSummary: '豆列核对结果',
+    doulistDirectory: '无法确认个人豆列目录', doulistConflict: '豆列分类、所属账号或条目归属不符',
+    doulistUnavailable: '豆列暂时无法访问', doulistMarkup: '无法识别豆列内容',
+    doulistItemInvalid: '豆列条目无法读取或缺少编号', doulistPagination: '豆列分页重复或页码无效',
+    doulistCount: '豆列条目数量不符',
+    verificationRedirect: '请求转到了登录或验证页面',
+    doulistIncomplete: '未能读完豆列，已保留本地记录',
     statusPage: '接口广播已保存', statusWebPage: '网页广播已保存',
     statusFallback: '接口未能确认已读完，改用个人广播网页补查',
     statusRepeated: '广播页或翻页位置重复', statusFormat: '无法完整识别广播页面',
+    statusDetailCheck: '广播详情补查', statusDetailGap: '补查后仍缺少广播详情',
+    statusDetailDeferred: '单条广播详情访问受限，本次停止补查详情，继续读取列表',
+    statusPartial: '已读完广播列表，1 条待核对，已保留可用记录',
+    statusWebSummary: '广播内容核对结果',
     statusIncomplete: '本次未能读完广播，已保留保存成功的记录',
     mailList: '读取会话列表', mailTotal: '会话统计完成', mailSaved: '会话已保存', mailBatch: '消息批次已保存',
     mailEstimate: '网站提供的页数异常，按实际会话统计',
+    mailSystemFound: '已找到系统豆邮', mailSystemMissing: '未能确认系统豆邮入口，已保留旧通知',
     mailWarning: '豆瓣返回会话错误，该会话未完成', mailError: '读取会话失败',
     mailDenied: '无法访问该会话，请在豆瓣检查访问权限', mailRate: '访问过于频繁，请稍后继续',
     mailRepeated: '页面重复，已停止翻页', mailEmpty: '消息页为空，无法确认是否读完',
@@ -210,6 +232,10 @@ const diagnosticLabels = {
 const requestLabels = {
     login: '登录检查', profile: '账号资料', api: '数据接口', page: '网页', upload: '图片上传',
     mailList: '会话列表', mailHistory: '消息记录', statusList: '广播列表', statusDetail: '广播详情',
+    mailSystem: '系统豆邮', albumIndex: '个人相册网页', annotationIndex: '笔记列表',
+    photo_albums: '相册列表接口', annotations: '笔记列表接口', albumPage: '相册内容', photoDetail: '照片详情',
+    owned_doulists: '创建的豆列接口', following_doulists: '收藏的豆列接口', doulistIndex: '个人豆列网页',
+    annotationDetail: '笔记正文', doulistItems: '豆列内容',
     statusWeb: '广播网页', other: '其他请求'
 };
 const logTime = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'short', timeStyle: 'medium', hour12: false});
@@ -224,6 +250,7 @@ function diagnosticLine(event) {
         if (stage) parts.push(diagnosticStages[stage]);
         parts.push(diagnosticLabels[code] || '任务事件');
     }
+    if (task === 'doulist' && event.list) parts.push('第 ' + event.list + ' 个豆列');
     if (page && !['taskCompleted', 'mailTotal'].includes(code)) parts.push((mail ? '列表' : '') + '第 ' + page + ' 页');
     if (conversation && code !== 'taskCompleted') parts.push('第 ' + conversation + ' 个会话');
     if (batch && code !== 'taskCompleted') parts.push('消息第 ' + batch + ' 批');
@@ -233,6 +260,33 @@ function diagnosticLine(event) {
     if (code === 'mailContact' && count) parts.push('有 ' + count + ' 个会话无法识别');
     if (code === 'outboundSkipped') parts.push('已跳过 ' + count + ' 项');
     if (code === 'statusPage' || code === 'statusWebPage') parts.push('本页新增 ' + count + ' 条');
+    if (code === 'verificationRedirect') parts.push(requestLabels[event.operation]);
+    if (code === 'statusDetailCheck') parts.push('读到 ' + count + ' / ' + event.discovered + ' 条详情');
+    if (code === 'statusDetailGap') parts.push(count + ' 条待核对');
+    if (code === 'statusWebSummary') {
+        parts.push('转发 ' + event.reposts + ' 条', '含配图 ' + event.illustrated + ' 条', '详情待核对 ' + event.skipped + ' 条');
+    }
+    if (code === 'annotationPages') parts.push('有页码 ' + count + ' / ' + total + ' 条');
+    if (code === 'photoMetadata' && count) parts.push(count + ' 个相册待核对');
+    if (task === 'doulist') {
+        if (code === 'doulistSummary') {
+            parts.push('已保存 ' + completion + ' / ' + total + ' 个豆列');
+            if (event.discovered !== undefined) {
+                if (total > event.discovered) parts.push('目录缺少 ' + (total - event.discovered) + ' 个豆列');
+                if (event.discovered > completion) parts.push('读取或核对失败 ' + (event.discovered - completion) + ' 个豆列');
+            } else if (event.skipped) parts.push('未保存 ' + event.skipped + ' 个豆列');
+            parts.push('共保存 ' + event.stored + ' 个条目');
+        } else if (count !== undefined) {
+            if (['doulistOwned', 'doulistFollowing', 'doulistFallback'].includes(code)) {
+                const label = code === 'doulistFallback' ? '接口返回 ' : '读到 ';
+                parts.push(label + count + (total ? ' / ' + total : '') + ' 个豆列');
+            } else {
+                const label = code === 'doulistSaved' ? '已保存 ' : code === 'doulistPage' ? '累计读到 ' : '读到 ';
+                parts.push(label + count + (total == null ? '' : ' / ' + total) + ' 个条目');
+            }
+        }
+        if (event.unavailable) parts.push('其中 ' + event.unavailable + ' 个条目暂不可见');
+    }
     if (code === 'mailTotal') parts.push('共 ' + total + ' 个会话');
     if (code === 'mailIncomplete') parts.push(count + ' 个会话读取失败');
     if (code === 'folderSaved') parts.push('写入 ' + event.written + ' 个数据文件', '复用 ' + event.reused + ' 个');
@@ -242,9 +296,10 @@ function diagnosticLine(event) {
     if (mail && messages !== undefined && (total || messages > 0)) parts.push('累计保存 ' + messages + ' 条消息');
     if (task === 'status' && completion !== undefined) {
         parts.push('本次保存 ' + completion + ' 条');
+        if (code === 'taskCompleted' && event.skipped) parts.push(event.skipped + ' 条待核对');
         if (total) parts.push('主页显示 ' + total + ' 条');
         if (event.stored !== undefined) parts.push('本地共 ' + event.stored + ' 条');
-    } else if (!mail && completion !== undefined && (completion || total)) {
+    } else if (!mail && code !== 'doulistSummary' && completion !== undefined && (completion || total)) {
         parts.push('进度 ' + completion + (total ? ' / ' + total : ''));
     }
     if (code !== 'request' && requests !== undefined) parts.push(requests + ' 次请求');
@@ -269,8 +324,14 @@ function renderProgress($task, name, task, running) {
         detail = total || task.done ? '已保存 ' + number(task.messages) + ' 条消息' : '已发现 ' + number(task.discovered) + ' 个会话';
     } else if (name === 'status') {
         title = (task.done ? '已完成，' : running ? '' : '未完成，') + '本次保存 ' + completion + ' 条';
+        if (task.skipped) title += '，' + number(task.skipped) + ' 条待核对';
         detail = [total ? '主页显示 ' + total + ' 条' : '',
             task.stored !== undefined ? '本地共 ' + number(task.stored) + ' 条' : ''].filter(Boolean).join(' · ');
+    } else if (['photo', 'doulist', 'annotation'].includes(name)) {
+        const unit = {photo: ' 个相册', doulist: ' 个豆列', annotation: ' 条笔记'}[name];
+        title = (task.done ? '已完成 ' : running ? '' : '未完成 ') +
+            completion + (total && !task.done ? ' / ' + total : '') + unit;
+        if (name === 'doulist' && !total && !task.done) title = running ? '正在核对创建和收藏的豆列' : '数量待核对';
     } else if (name === 'blacklist' && !task.done) {
         title += ' 页';
     } else if (name === 'files' || name.startsWith('migrate/')) {
@@ -305,7 +366,7 @@ export default class ServicePanel {
         this.problemsOnly = this.panel.querySelector('#problems-only');
         this.copyLog = this.panel.querySelector('#copy-log');
         this.logHint = this.panel.querySelector('.log-hint');
-        this.problemsOnly.onchange = () => this.renderLogs(this.job?.diagnostics, true);
+        this.problemsOnly.onchange = () => this.renderLogs(this.job, true);
         this.copyLog.onclick = async () => {
             try {
                 await navigator.clipboard.writeText(this.$logs.text());
@@ -337,7 +398,8 @@ export default class ServicePanel {
         this.panel.querySelector('.job-message').textContent = '无法保存任务，请检查浏览器存储空间。';
     }
 
-    renderLogs(entries = [], reset = false) {
+    renderLogs(job, reset = false) {
+        const entries = diagnosticEntries(job);
         const problems = entries.filter(isDiagnosticProblem);
         const visible = this.problemsOnly.checked ? problems : entries;
         const text = visible.map(diagnosticLine).join('\n') || '当前没有异常。';
@@ -364,7 +426,7 @@ export default class ServicePanel {
         if (reset) this.problemsOnly.checked = false;
         this.job = job;
         this.renderWatch();
-        this.renderLogs(job?.diagnostics, reset);
+        this.renderLogs(job, reset);
         const labels = {
             queued: '准备中', running: '运行中', completed: '已完成',
             stopped: '已停止', failed: '未完成', interrupted: '已中断'

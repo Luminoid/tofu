@@ -1,6 +1,6 @@
 // Restored messages can contain old HTML. Rebuild text and links in an
 // inert template so opening a conversation never loads embedded resources.
-function webLink(value) {
+export function webLink(value) {
     if (!value) return null;
     try {
         const url = new URL(value, 'https://www.douban.com/');

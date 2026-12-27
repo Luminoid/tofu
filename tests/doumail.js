@@ -33,6 +33,7 @@ async function checkPages() {
         const request = async (resource, init) => {
             const url = new URL(resource);
             check(url.origin === 'https://www.douban.com', 'Unexpected mail host');
+            if (url.pathname === '/doumail/system/' && init.redirect === 'manual') return new Response('', {status: 404});
             if (url.pathname === '/doumail/') {
                 const offset = url.searchParams.get('start');
                 check(Object.hasOwn(pages, offset) && !offsets.includes(offset) && url.search === '?start=' + offset,
@@ -55,7 +56,7 @@ async function checkPages() {
         } catch (cause) {
             error = cause;
         }
-        if (!failure && error) throw error;
+        if (!failure && error) throw new Error('Mail batch ' + calls + ' failed: ' + error);
         if (failure) {
             check(error && TaskError.diagnostic(error).code === failure && task.completion === completed,
                 'Expected incomplete mail with ' + failure);
@@ -159,6 +160,106 @@ async function checkPages() {
     }
 }
 
+async function checkSystemMail() {
+    const db = new Storage(197).local;
+    const url = 'https://www.douban.com/doumail/system/';
+    const system = contact('0').replace('/doumail/private-link/', '/doumail/system/?ck=private-query');
+    const date = '<div class="split-line">2025-06-18</div>';
+    const notice = '<li><div class="title"><span class="time">2025-06-17 12:12</span>' +
+        '<p>private-notice<img src="https://invalid.example/private-file"></p></div></li>';
+    const shell = '<div id="chat-list"></div><div class="load-more"></div>';
+    const base = '<base href="https://invalid.example/">';
+    async function run(inboxRows, responses, expected, complete) {
+        const task = new Doumail();
+        const diagnostics = [];
+        const request = async (resource, init) => {
+            if (resource === 'https://www.douban.com/doumail/?start=0') {
+                return new Response(inboxRows.startsWith('<nav>') ? inboxRows : listing(inboxRows));
+            }
+            const [key, data] = responses.shift() || [];
+            if (resource === 'https://www.douban.com/j/doumail/loadmore') {
+                check(init.method === 'POST' && key === 'history/' + init.body.get('target_id') + '/' + init.body.get('start'),
+                    'Unexpected history target');
+                return Response.json(data);
+            }
+            const redirect = inboxRows.includes('/doumail/system/') ? 'error' : 'manual';
+            check(typeof key === 'number' && resource === url + (key ? '?start=' + key : '') &&
+                !init.method && init.redirect === redirect, 'Unsafe system message request');
+            return data instanceof Response ? data : new Response(data);
+        };
+        task.init(request, {event: (key, fields) => diagnostics.push({key, fields})},
+            1, {cookies: {ck: 'private-cookie'}}, db, {}, false);
+        let failure;
+        try {
+            await task.run();
+        } catch (error) {
+            if (!expected) throw new Error('System mail batch ' + task.batch + ' failed: ' + error);
+            failure = TaskError.diagnostic(error);
+            diagnostics.push(failure);
+        }
+        check(!responses.length && failure?.code === expected && task.completion === complete, 'Unexpected system thread completion');
+        check(!/private-|https?:|90000456/.test(JSON.stringify(diagnostics)), 'System message leaked into diagnostics');
+        return task;
+    }
+
+    try {
+        // Ordinary and system messages can have the same server ID. Older
+        // notice lists can also contain identical messages without IDs.
+        const mixed = system + contact('12') + system;
+        const responses = () => [
+            [0, base + date + chat(90000456) + next(1)],
+            [1, listing(notice + notice)],
+            ['history/12/0', page(90000456)]
+        ];
+        const task = await run(mixed, responses(), undefined, 2);
+        check(task.total === 2 && task.messages === 4 && (await db.doumailContact.get(0)).url === url,
+            'System thread missing or counted twice');
+        const messages = await db.doumail.where({contact: 0}).toArray();
+        check(messages.length === 3 && messages[0].datetime === '2025-06-18 12:34' &&
+            messages[1].content.includes('private-file') && messages.every(row => Number.isSafeInteger(row.id)),
+            'System message metadata or attachment lost');
+        await run(mixed, responses(), undefined, 2);
+        check(await db.doumail.count() === 4 && (await db.doumail.get(90000456)).contact === 12,
+            'Overlap with ordinary message or duplicate after retry');
+        const nav = '<nav><a href="/doumail/system/">通知</a></nav>';
+        await run(nav + listing(''), [[0, date + chat(90000456)]], undefined, 1);
+        await run(nav + listing(system), [[0, date + chat(90000456)]], undefined, 1);
+
+        // Loading the legacy history is allowed only after the explicit
+        // system URL and its dynamic message container have been confirmed.
+        await run(system, [[0, shell], ['history/0/0', page(90000456, true)], ['history/0/1', page(90000457)]], undefined, 1);
+        check(await db.doumail.count() === 5 && (await db.doumail.get(90000456)).contact === 12 &&
+            (await db.doumail.get(messages[0].id)).datetime === '2025-06-18 12:34',
+            'System history did not preserve the date or resume by stable ID');
+        await run(system, [[0, listing(notice) + next(1)], [1, listing(notice) + next(2)]], 'mailIncomplete', 0);
+        await run(system, [[0, date + chat(4) + next(1).replace('?start', 'https://invalid.example/?start')]], 'mailIncomplete', 0);
+        await run(system + contact('12'), [[0, '<p>private-unexpected</p>'], ['history/12/0', page(90000456)]], 'mailIncomplete', 1);
+        await run(system, [[0, '<input type="password">' + shell]], 'login', 0);
+        await run(system, [[0, new Response('', {status: 429})]], 'http', 0);
+        await run(system, [[0, shell], ['history/0/0', {err: '请求频繁'}]], 'mailRate', 0);
+        await run(system, [[0, '<input name="target_id" value="12">' + shell]], 'mailIncomplete', 0);
+        await run(system, [[0, listing(contact('12'))]], 'mailIncomplete', 0);
+        await run(system.replace('data-id="0"', 'data-id="12"') +
+            system.replace('/doumail/system/', 'https://invalid.example/doumail/system/') +
+            contact('0').replace('private-preview', '<a class="url" href="/doumail/system/">private-preview</a>'),
+            [], 'mailContact', 0);
+        check(await db.doumail.count() === 5, 'Malformed response overwrote prior system messages');
+        const unseen = await run(contact('12'), [['history/12/0', page(90000456)],
+            [0, '<h1>系统豆邮</h1><div class="system-message" data-id="400"><time>2025-01-01</time>' +
+                '<p class="content">private-notice</p></div>']], undefined, 2);
+        check(unseen.total === 2 && await db.doumail.where({contact: 0}).count() === 5,
+            'Omitted system thread was not checked independently');
+        await run(contact('12'), [['history/12/0', page(90000456)], [0, shell]], undefined, 1);
+        const partial = await run(contact('12'), [['history/12/0', page(90000456)],
+            [0, '<title>系统豆邮</title>' + date + chat(4) + next(0)]], 'mailIncomplete', 1);
+        check(partial.total === 2 && partial.conversation === 2 && partial.batch === 1,
+            'A broken system pager lost its conversation or stopped later tasks');
+        check(await db.doumail.count() === 6, 'An unverified chat widget selected a participant');
+    } finally {
+        await db.delete();
+    }
+}
+
 async function checkRetry() {
     const service = await Service.getInstance();
     const previous = window.fetch;
@@ -170,6 +271,7 @@ async function checkRetry() {
     window.fetch = async (resource, init) => {
         const url = new URL(resource, location.href);
         if (url.hostname !== 'www.douban.com') return previous(resource, init);
+        if (url.pathname === '/doumail/system/' && init.redirect === 'manual') return new Response('', {status: 404});
         check(++requests <= 6 && init.credentials === 'include', 'Unexpected mail service request');
         if (url.pathname === '/doumail/') return new Response(inbox(70000123, 1));
         check(url.pathname === '/j/doumail/loadmore', 'Unexpected history endpoint');
@@ -235,6 +337,7 @@ async function checkRetry() {
                 check(url.search === '?start=1', 'Unexpected inbox offset');
                 return new Response(repaired ? inbox(1, 0) : listing(contact('private-invalid')));
             }
+            if (url.pathname === '/doumail/system/' && init.redirect === 'manual') return new Response('', {status: 404});
             check(init.body.get('target_id') === '70000123', 'Sent an invalid participant to the server');
             return Response.json({more: false, html: chat(90000456) + chat(90000457)});
         };
@@ -261,5 +364,6 @@ async function checkRetry() {
 
 export async function checkDoumail() {
     await checkPages();
+    await checkSystemMail();
     await checkRetry();
 }

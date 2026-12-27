@@ -1,7 +1,7 @@
 import Settings from '../settings.js';
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
-import {checkedJSON, fetchImage, imageURL, isPublic, reportSkips, rows, snapshotVersion} from './migrate/outbound.js';
+import {checkedJSON, fetchImage, imageURL, isPublic, outboundFilter, reportSkips, rows} from './migrate/outbound.js';
 
 export const TASK_FILES_SETTINGS = {
     '同步图片.cloudName': '',
@@ -20,24 +20,24 @@ export default class Files extends Task {
         };
         const db = this.storage;
         const publicAlbums = new Set();
-        const version = await snapshotVersion(db, 'photo');
+        const currentPhoto = await outboundFilter(db, 'photo');
         for await (const row of rows(db.album)) {
-            if (version && row.version === version && row.album?.privacy === 'public' && isPublic(row.album)) {
+            if (currentPhoto(row) && row.album?.privacy === 'public' && isPublic(row.album)) {
                 publicAlbums.add(row.id);
                 add(row.album.cover_url);
             } else this.skipped++;
         }
         for await (const row of rows(db.photo)) {
-            if (row.version === version && publicAlbums.has(row.album) && isPublic(row.photo, true)) {
+            if (currentPhoto(row) && publicAlbums.has(row.album) && isPublic(row.photo, true)) {
                 add(row.photo.cover);
                 add(row.photo.raw);
             } else this.skipped++;
         }
         for (const table of ['note', 'review', 'annotation', 'status']) {
-            const current = await snapshotVersion(db, table);
+            const current = await outboundFilter(db, table);
             for await (const row of rows(db[table])) {
                 const record = row[table];
-                if (!current || row.version !== current || row.fromWeb || !isPublic(record)) {
+                if (!current(row) || row.fromWeb || !isPublic(record)) {
                     this.skipped++;
                     continue;
                 }

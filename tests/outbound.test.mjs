@@ -8,6 +8,7 @@ import Interest from '../extension/tasks/migrate/interest.js';
 import Note from '../extension/tasks/migrate/note.js';
 import Review from '../extension/tasks/migrate/review.js';
 import TaskError from '../extension/services/TaskError.js';
+import {mergeRecord} from '../extension/services/MergeRecords.js';
 
 function collection(data) {
     return {
@@ -195,6 +196,54 @@ test('upload requires a valid destination and fresh consent before any requests'
 const cdn = 'https://img.example.doubanio.com/';
 const album = {id: 1, version: 2, album: {privacy: 'public', title: 'private-title', cover_url: cdn + 'photo.jpg?ck=private'}};
 const jpeg = () => new Response('synthetic', {headers: {'content-type': 'image/jpeg'}});
+
+test('a public local mark with a private folder copy stays local until a fresh backup', async () => {
+    const shared = {subject: {id: '1', title: 'Synthetic'}, comment: 'keep local'};
+    const local = mark(1, {...shared, is_private: false});
+    const folder = mark(1, {...shared, is_private: true});
+    const merged = mergeRecord('interest', local, folder).row;
+    assert.equal(merged.interest.comment, shared.comment);
+    assert.equal(merged.mergeHistory[0].interest.is_private, true);
+    assert.equal(local.version, 2);
+    // Pre-release builds retained the old local version even on conflicts.
+    const earlier = {...merged, version: 2};
+    for (const [row, verified] of [[merged, 2], [earlier, undefined], [earlier, 1]]) {
+        const {task} = runFixture(Interest, {interest: [row]}, () => assert.fail('Sent a disputed mark'));
+        task.storage.table = () => ({get: async () => ({version: 2, verifiedMergeVersion: verified})});
+        await task.run();
+        assert.equal(task.skipped, 1);
+    }
+    const refreshed = {...merged, version: 3};
+    const {task} = runFixture(Interest, {interest: [refreshed]}, async () => Response.json({r: 0}));
+    task.storage.table = () => ({get: async () => ({version: 3, verifiedMergeVersion: 3})});
+    await task.run();
+    assert.equal(task.completion, 1);
+});
+
+test('unconfirmed merged text, album covers, photos and status images cannot be sent', async () => {
+    const conflict = (name, local) => mergeRecord(name, local, {
+        ...local, [name]: {...local[name], privacy: 'private'}
+    }).row;
+    const data = {
+        album: [conflict('album', album), {id: 2, version: 2, album: {privacy: 'public'}}],
+        photo: [conflict('photo', {id: 9, version: 2, album: 2, photo: {raw: cdn + 'private.jpg'}})],
+        status: [conflict('status', {id: 5, version: 2,
+            status: {is_private: false, images: [{large: {url: cdn + 'private.jpg'}}]}})]
+    };
+    for (const name of ['note', 'annotation', 'review']) {
+        data[name] = [conflict(name, {id: 3, version: 2, [name]: {is_public: true, fulltext: 'keep local'}})];
+    }
+    for (const Type of [Files, Note, Review, Annotation]) {
+        const {task} = runFixture(Type, data, () => assert.fail('Unexpected network access'));
+        task.storage.table = () => ({get: async () => ({version: 2, verifiedMergeVersion: 2})});
+        task.parseHTML = () => assert.fail('Converted unverified content');
+        if (Type === Files) assert.equal((await task.extractImages()).size, 0);
+        else {
+            await task.run();
+            assert.equal(task.skipped, 1);
+        }
+    }
+});
 
 test('a pending version cannot authorize a write from the previous public snapshot', async t => {
     configure(t, 'sample-cloud', () => true);

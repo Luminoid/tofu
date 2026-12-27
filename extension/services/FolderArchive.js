@@ -106,6 +106,13 @@ async function readPart(data, part) {
     return rows;
 }
 
+// Validate the bytes before exposing any rows. Merge previews can then
+// compare one page at a time without copying the entire archive into memory.
+export async function* archivePages(folder, parts) {
+    const data = await dataDirectory(folder);
+    for (const part of parts) yield await readPart(data, part);
+}
+
 async function dataDirectory(folder) {
     try {
         return await folder.getDirectoryHandle(DATA);
@@ -212,9 +219,13 @@ async function snapshot(data, previous, accountIds, change, stats) {
 
 // An update check must never change the copy it is inspecting. Compare the
 // whole local library too, in case a previous tab was interrupted mid-save.
-export async function matchesLibrary(index, accountIds) {
+export async function librarySnapshot(accountIds) {
     const databases = await snapshot(null, null, accountIds);
-    return index.revision === await revision(databases);
+    return {databases, revision: await revision(databases)};
+}
+
+export async function matchesLibrary(index, accountIds) {
+    return index.revision === (await librarySnapshot(accountIds)).revision;
 }
 
 export async function publishArchive(folder, previous, accountIds, change, prepare) {
@@ -222,7 +233,10 @@ export async function publishArchive(folder, previous, accountIds, change, prepa
     const stats = {written: 0, reused: 0};
     const databases = await snapshot(data, previous, accountIds, change, stats);
     const index = {format: FORMAT, savedAt: Date.now(), revision: await revision(databases), databases};
-    if (index.revision === previous?.revision) return {index: previous, ...stats};
+    if (index.revision === previous?.revision) {
+        if ((await readIndex(folder))?.revision !== previous.revision) throw new ArchiveError('conflict');
+        return {index: previous, ...stats};
+    }
 
     // Only the index changes in place. Remember the intended revision first,
     // so a browser exit after close but before the IDB update is recoverable.

@@ -3,6 +3,7 @@ import Settings from './settings.js';
 import Job, {checkin} from './services/Job.js';
 import Storage from './storage.js';
 import TaskError, {diagnosticCounts} from './services/TaskError.js';
+import {directStatusDenial, verificationURL} from './tasks/profilePages.js';
 import {LIBRARY_LOCK as RUNNER, withLibraryLock, protectFolderBeforeDeletion, folderStatus} from './services/FolderBackup.js';
 
 export const SERVICE_SETTINGS = {
@@ -25,10 +26,19 @@ const TASKS = new Map([
 
 const MAX_DIAGNOSTICS = 200;
 const MAX_RETAINED_PROBLEMS = 20;
-const taskEvents = new Set(['mailList', 'mailTotal', 'mailSaved', 'mailBatch', 'mailEstimate', 'mailWarning', 'mailDenied',
-    'mailContact', 'statusPage', 'statusWebPage', 'statusFallback', 'statusRepeated', 'statusFormat', 'outboundSkipped']);
+const listProblems = new Set(['doulistRedirect', 'doulistDirectory', 'doulistConflict', 'doulistUnavailable',
+    'doulistMarkup', 'doulistItemInvalid', 'doulistPagination', 'doulistCount']);
+const summaryEvents = new Set(['annotationPages', 'doulistOwned', 'doulistFollowing', 'doulistSummary',
+    'statusWebSummary', 'statusPartial', 'statusDetailDeferred', 'mailTotal', 'mailSystemFound', 'mailSystemMissing',
+    'outboundSkipped', 'photoListInvalid', 'photoMetadata', 'photoCountMismatch']);
+const taskEvents = new Set(['mailList', 'mailSaved', 'mailBatch', 'mailEstimate', 'mailWarning', 'mailDenied',
+    'mailContact', 'statusPage', 'statusWebPage', 'statusFallback', 'statusRepeated', 'statusFormat',
+    'photoFallback', 'annotationFallback', 'doulistFallback', 'doulistPage', 'doulistSaved', 'statusDetailCheck', 'statusDetailGap',
+    ...listProblems, ...summaryEvents]);
 const routineEvents = new Set(['started', 'resumed', 'taskStarted', 'taskCompleted', 'completed',
-    'progress', 'info', 'mailList', 'mailTotal', 'mailSaved', 'mailBatch', 'folderSaved', 'statusPage', 'statusWebPage']);
+    'progress', 'info', 'mailList', 'mailTotal', 'mailSaved', 'mailBatch', 'folderSaved', 'statusPage', 'statusWebPage',
+    'doulistOwned', 'doulistFollowing', 'doulistPage', 'doulistSaved', 'doulistSummary', 'annotationPages', 'statusDetailCheck',
+    'statusWebSummary', 'mailSystemFound']);
 const reasons = {
     timeout: '请求超时，请稍后重试。', network: '请求失败，请检查网络连接后重试。',
     quota: '浏览器存储空间不足，请释放空间后重试。', storage: '读写本地备份失败，请检查浏览器存储空间。',
@@ -43,18 +53,46 @@ function activeTask(job) {
 
 export function isDiagnosticProblem(entry) {
     if (entry.code === 'request') return !entry.status || entry.status >= 400;
+    if (entry.code === 'doulistOwned' || entry.code === 'doulistFollowing') return entry.count < entry.total;
+    if (entry.code === 'doulistSaved') return entry.unavailable > 0;
+    if (entry.code === 'doulistSummary') return entry.skipped > 0 || entry.unavailable > 0;
     return !routineEvents.has(entry.code);
 }
 
 function recordDiagnostic(job, details, task = activeTask(job)) {
     const entries = job.diagnostics ??= [];
-    entries.push({time: Date.now(), task, ...details});
+    const entry = {time: Date.now(), task, ...details};
+    entries.push(entry);
     if (entries.length > MAX_DIAGNOSTICS) {
         // Keep recent failures through noisy debug runs, leaving room for
         // the newest activity even if a job encounters many errors.
         const index = entries.findIndex(entry => !isDiagnosticProblem(entry));
         entries.splice(index >= 0 && index < MAX_RETAINED_PROBLEMS ? index : 0, 1);
     }
+    return entry;
+}
+
+// Only fixed slots and the same sanitized entries used in the detailed log.
+// Neither the number of requests nor the number of lists grows this store.
+function recordTaskEvent(job, details, outcome = false) {
+    const entry = recordDiagnostic(job, details);
+    const {task, code} = entry;
+    if (!TASKS.has(task) || !(outcome || summaryEvents.has(code) || listProblems.has(code))) return;
+    const summaries = job.summaries ??= {};
+    const summary = summaries[task] ??= {};
+    if (outcome) summary.outcome = entry;
+    else if (listProblems.has(code)) summary[code] ??= entry;
+    else summary[code] = entry;
+}
+
+// Chrome session storage serializes the entries, so object identity cannot
+// tell whether a saved summary is still present in the rolling log.
+export function diagnosticEntries(job) {
+    const recent = job?.diagnostics || [];
+    const retained = Object.values(job?.summaries || {}).flatMap(Object.values).filter(entry =>
+        !recent.some(row => row.time === entry.time && row.task === entry.task && row.code === entry.code &&
+            Object.keys(entry).every(key => entry[key] === row[key])));
+    return retained.length ? [...retained, ...recent].sort((a, b) => a.time - b.time) : recent;
 }
 
 function metrics(job, overall = false, now = Date.now()) {
@@ -73,7 +111,19 @@ function operation(url) {
     if (url.hostname === 'api.cloudinary.com') return 'upload';
     if (url.pathname === '/mine/') return 'login';
     if (url.pathname === '/doumail/') return 'mailList';
+    if (url.pathname === '/doumail/system/') return 'mailSystem';
     if (url.pathname === '/j/doumail/loadmore') return 'mailHistory';
+    if (/^\/people\/[^/]+\/photos\/?$/.test(url.pathname)) return 'albumIndex';
+    if (/^\/photos\/album\/\d+/.test(url.pathname)) return 'albumPage';
+    if (/^\/photos\/photo\/\d+/.test(url.pathname)) return 'photoDetail';
+    if (/^\/people\/[^/]+\/doulists(?:\/|$)/.test(url.pathname)) return 'doulistIndex';
+    if (/^\/rexxar\/api\/v2\/user\/[^/]+\//.test(url.pathname)) {
+        const action = url.pathname.split('/')[6];
+        if (['photo_albums', 'annotations', 'owned_doulists', 'following_doulists'].includes(action)) return action;
+    }
+    if (/^\/people\/[^/]+\/annotation\//.test(url.pathname)) return 'annotationIndex';
+    if (/^\/annotation\/\d+\/?$/.test(url.pathname)) return 'annotationDetail';
+    if (/^\/doulist\/\d+\/?$/.test(url.pathname)) return 'doulistItems';
     if (url.pathname.startsWith('/rexxar/api/v2/status/user_timeline/')) return 'statusList';
     if (url.pathname.startsWith('/rexxar/api/v2/status/')) return 'statusDetail';
     if (/^\/people\/[^/]+\/statuses\/?$/.test(url.pathname)) return 'statusWeb';
@@ -134,6 +184,13 @@ export default class Service extends EventTarget {
 
     async createJob(targetUserId, localUserId, tasks, isOffline = false) {
         const names = tasks.map(({name}) => name.toLowerCase());
+        // A long, interrupted inbox must not strand the selected lists.
+        const inbox = names.indexOf('doumail');
+        const lists = names.indexOf('doulist');
+        if (inbox >= 0 && lists > inbox) {
+            names.splice(lists, 1);
+            names.splice(inbox, 0, 'doulist');
+        }
         if (!names.length || names.some(name => !TASKS.has(name) || name.startsWith('migrate/') !== !!localUserId)
             || (localUserId && (targetUserId || isOffline)) || (isOffline && (!targetUserId || names.some(name => name !== 'files')))) {
             throw new TaskError('请选择有效的备份项目。');
@@ -175,7 +232,7 @@ export default class Service extends EventTarget {
             } else if (job?.state === 'running') {
                 job.state = 'interrupted';
                 job.message = '任务已中断。请确认登录账号后再继续备份。';
-                recordDiagnostic(job, {code: 'interrupted', ...metrics(job, false, job.metrics?.updatedAt)});
+                recordTaskEvent(job, {code: 'interrupted', ...metrics(job, false, job.metrics?.updatedAt)}, true);
                 delete job.metrics;
                 await this.save(job);
             }
@@ -204,6 +261,9 @@ export default class Service extends EventTarget {
 
     startTask(job, name) {
         const run = job.metrics;
+        // A retry replaces only this task's summaries. Its earlier detailed
+        // events stay in the rolling log while there is still room.
+        if (job.summaries) delete job.summaries[name];
         this.httpFailure = undefined;
         run.task = name;
         run.taskAt = run.lastProgress = Date.now();
@@ -220,13 +280,13 @@ export default class Service extends EventTarget {
     }
 
     completeTask(job) {
-        recordDiagnostic(job, {code: 'taskCompleted', ...metrics(job)});
+        recordTaskEvent(job, {code: 'taskCompleted', ...metrics(job)}, true);
         delete job.metrics.task;
         delete job.activeTask;
     }
 
     incompleteTask(job, details) {
-        recordDiagnostic(job, {...metrics(job), ...details});
+        recordTaskEvent(job, {...metrics(job), ...details}, true);
         delete job.metrics.task;
         delete job.activeTask;
     }
@@ -256,7 +316,8 @@ export default class Service extends EventTarget {
             } else {
                 const job = {
                     id: previous.id, owner: previous.owner, tasks: ['interest'],
-                    incremental: true, progress: [], completed: [], diagnostics: current.diagnostics || []
+                    incremental: true, progress: [], completed: [], diagnostics: current.diagnostics || [],
+                    summaries: current.summaries || {}
                 };
                 await this.execute(job);
                 if (job.state !== 'completed') throw new TaskError(job.message);
@@ -288,8 +349,8 @@ export default class Service extends EventTarget {
                 info: () => this.debug && recordDiagnostic(job, {code: 'info'}),
                 warning: () => recordDiagnostic(job, {code: 'warning', ...metrics(job)}),
                 event: (code, context) => {
-                    if (!taskEvents.has(code) || (code === 'mailBatch' && !this.debug)) return;
-                    recordDiagnostic(job, {code, ...diagnosticCounts(context)});
+                    if (!taskEvents.has(code) || (!this.debug && (code === 'mailBatch' || code === 'doulistPage'))) return;
+                    recordTaskEvent(job, {code, ...diagnosticCounts(context)});
                 }
             };
             const runner = new Job(this, job, tasks);
@@ -301,6 +362,9 @@ export default class Service extends EventTarget {
                 job.state = 'completed';
                 job.message = job.tasks.some(name => name === 'files' || name.startsWith('migrate/'))
                     ? '任务完成。请核对成功和跳过的项目数量。' : '任务完成。请到「浏览备份」选择账号并导出。';
+                if (job.progress?.[job.tasks.indexOf('status')]?.skipped) {
+                    job.message += ' 广播有 1 条待核对，可新建广播任务补查。';
+                }
                 recordDiagnostic(job, {code: 'completed', ...metrics(job, true)}, 'job');
             }
         } catch (error) {
@@ -312,7 +376,7 @@ export default class Service extends EventTarget {
             if (details.code === 'task' && this.httpFailure) {
                 Object.assign(details, {code: 'http', stage: 'fetch', status: this.httpFailure});
             }
-            recordDiagnostic(job, {...metrics(job), ...details});
+            recordTaskEvent(job, {...metrics(job), ...details}, true);
             const reason = !stopped && error instanceof TaskError ? error.message :
                 reasons[details.code] || reasons.runtime;
             job.message = [job.activeTask, reason].filter(Boolean).join('，');
@@ -366,10 +430,16 @@ export default class Service extends EventTarget {
                 });
             }
         }
+        // The broadcast task checks the refusal body for login and rate
+        // limits before deciding whether it can continue with the web list.
+        if (job.metrics?.task === 'status' && method === 'GET' && directStatusDenial(url, response)) {
+            this.httpFailure = undefined;
+            return response;
+        }
         this.httpFailure = Number.isInteger(response.status) && response.status >= 400 && response.status <= 599
             ? response.status : undefined;
-        if (douban && ([401, 403, 429].includes(response.status) ||
-            /^https:\/\/(accounts|sec)\.douban\.com\//.test(response.url))) {
+        if (douban && ([401, 403, 418, 429].includes(response.status) || verificationURL(response.url))) {
+            if (response.status === 200) recordDiagnostic(job, {code: 'verificationRedirect', operation: operation(url)});
             throw new TaskError('豆瓣要求登录或验证，或访问过于频繁。请在豆瓣确认账号，稍后再试。',
                 {stage: 'fetch', code: 'login', status: response.status});
         }

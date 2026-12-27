@@ -21,10 +21,24 @@ export function validID(id) {
         Number.isSafeInteger(Number(id)) && Number(id) > 0;
 }
 
-export async function snapshotVersion(storage, table) {
+async function currentSnapshot(storage, table) {
     const snapshot = await storage.table('version').get(table);
     const version = snapshot?.version;
-    return !snapshot?.pending && Number.isSafeInteger(version) && version > 0 ? version : null;
+    return !snapshot?.pending && Number.isSafeInteger(version) && version > 0 ? snapshot : null;
+}
+
+export async function outboundFilter(storage, table) {
+    const snapshot = await currentSnapshot(storage, table);
+    return row => {
+        if (!snapshot) return false;
+        const {version, verifiedMergeVersion} = snapshot;
+        // Older merge builds kept a current-looking version on disputed
+        // rows. Only a completed scan under the new rules can confirm them.
+        if (row.mergeHistory?.length && verifiedMergeVersion !== version) return false;
+        // Incremental interest updates do not advance the full-scan version.
+        return row.version === version || (table === 'interest' &&
+            Number.isSafeInteger(row.version) && row.version > version);
+    };
 }
 
 // Never hold an IndexedDB transaction open across a network request.
@@ -125,16 +139,13 @@ export class Migration extends Task {
     }
 
     async migrate(table) {
-        const version = await snapshotVersion(this.storage, table);
+        const current = await outboundFilter(this.storage, table);
         const records = this.storage[table];
         this.total = await records.count();
         this.skipped = 0;
         try {
             for await (const row of rows(records)) {
-                // Incremental interest updates do not advance the full-scan version.
-                const current = version && (row.version === version || (table === 'interest' &&
-                    Number.isSafeInteger(row.version) && row.version > version));
-                if (!current || row.removedBySource || !isPublic(row[table])) {
+                if (!current(row) || row.removedBySource || !isPublic(row[table])) {
                     this.skipped++;
                     this.total--;
                     continue;
@@ -150,7 +161,7 @@ export class Migration extends Task {
 
 export class ContactMigration extends Migration {
     async migrateContacts(table, endpoint) {
-        const version = await snapshotVersion(this.storage, table);
+        const version = (await currentSnapshot(this.storage, table))?.version;
         const records = this.storage[table];
         if (!version) {
             this.total = 0;

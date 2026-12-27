@@ -1,21 +1,23 @@
 const stages = new Set(['fetch', 'parse', 'profile', 'save', 'login', 'task']);
 const codes = new Set(['network', 'timeout', 'response', 'quota', 'storage', 'http',
     'login', 'parse', 'runtime', 'stopped', 'task', 'mailError', 'mailRepeated',
-    'photoIncomplete', 'mailEmpty', 'mailFormat', 'mailPagination', 'mailContact', 'mailMessage',
+    'photoIncomplete', 'annotationIncomplete', 'doulistIncomplete',
+    'mailEmpty', 'mailFormat', 'mailPagination', 'mailContact', 'mailMessage',
     'mailIncomplete', 'mailDenied', 'mailRate', 'statusIncomplete', 'statusFormat', 'statusRepeated']);
 const details = new WeakMap();
 
 // Only counts and ordinals supplied by the task may cross into session logs.
-// In particular, a numeric contact or message ID is never an allowed field.
+// List and conversation numbers are ordinals in the run, never database IDs.
 export function diagnosticCounts(context = {}) {
     const result = {};
-    for (const key of ['completion', 'total', 'discovered', 'messages', 'count', 'duplicates', 'stored', 'skipped']) {
+    for (const key of ['completion', 'total', 'discovered', 'messages', 'count', 'duplicates', 'stored', 'skipped',
+        'reposts', 'illustrated', 'unavailable']) {
         const value = context[key];
         if (Number.isSafeInteger(value) && value >= 0) result[key] = value;
     }
-    for (const key of ['page', 'conversation', 'batch']) {
+    for (const key of ['page', 'list', 'conversation', 'batch']) {
         const value = context[key];
-        if (Number.isSafeInteger(value) && value > 0 && (key !== 'page' || value <= 100000)) result[key] = value;
+        if (Number.isSafeInteger(value) && value > 0 && (!['page', 'list'].includes(key) || value <= 100000)) result[key] = value;
     }
     const status = context.status;
     if (Number.isInteger(status) && status >= 100 && status <= 599) result.status = status;

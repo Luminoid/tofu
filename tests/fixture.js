@@ -126,6 +126,9 @@ window.addEventListener('load', async () => {
                 trace('checking deletion, scheduling and migration isolation');
                 const {checkSafety} = await import('/safety.js');
                 await checkSafety();
+                trace('checking folder merge, conflicts and publication retry');
+                const {checkMerge} = await import('/merge.js');
+                await checkMerge();
                 await fetch('/success');
             };
             const timer = setInterval(() => {
@@ -138,6 +141,8 @@ window.addEventListener('load', async () => {
             }, 100);
         }
     } else if (location.hash === '#service') {
+        const {default: Service} = await import('/service.js');
+        (await Service.getInstance()).requestInterval = 0; // All requests here are synthetic.
         const timer = setInterval(async () => {
             const message = document.querySelector('.job-message').textContent;
             if (message.includes('无法保存任务') || document.querySelector('.service-status').textContent === '未完成') return report(message);
@@ -176,14 +181,29 @@ window.addEventListener('load', async () => {
             const files = unzipSync(await new Storage().dump(() => {}));
             if (!files['tofu[42].json'] || !files['tofu.json']) throw new Error('Incomplete ZIP');
             if (strFromU8(files['tofu.json']).includes('fake-verification')) throw new Error('Unexpected account state');
+            trace('checking blocklist');
             const {checkBlocklist} = await import('/blocklist.js');
             await checkBlocklist();
+            trace('checking broadcasts');
+            const {checkStatusMarkup} = await import('/statusMarkup.js');
+            await checkStatusMarkup();
             const {checkStatus} = await import('/status.js');
             await checkStatus();
+            trace('checking mail');
             const {checkDoumail} = await import('/doumail.js');
             await checkDoumail();
+            trace('checking albums');
             const {checkPhoto} = await import('/photo.js');
             await checkPhoto();
+            trace('checking annotations');
+            const {checkAnnotations} = await import('/annotation.js');
+            await checkAnnotations();
+            trace('checking lists');
+            const {checkDoulist} = await import('/doulist.js');
+            await checkDoulist();
+            trace('checking partial backup and retry');
+            const {checkCoverage} = await import('/coverage.js');
+            await checkCoverage();
             location.href = '/backup.html';
         }, 100);
     }

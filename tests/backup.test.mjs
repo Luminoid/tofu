@@ -5,6 +5,7 @@ import Job, {checkin} from '../extension/services/Job.js';
 import TaskError from '../extension/services/TaskError.js';
 import Storage from '../extension/storage.js';
 import Doumail from '../extension/tasks/doumail.js';
+import Doulist from '../extension/tasks/doulist.js';
 import Interest from '../extension/tasks/interest.js';
 import Status from '../extension/tasks/status.js';
 
@@ -15,7 +16,7 @@ const session = {
     async remove(key) { delete this.data[key]; }
 };
 globalThis.chrome = {storage: {session}, cookies: {get: async () => ({value: 'verification'})}};
-const {default: Service} = await import('../extension/service.js');
+const {default: Service, diagnosticEntries, isDiagnosticProblem} = await import('../extension/service.js');
 
 const subject = {
     id: '456', subject: {id: '123', title: 'Example', rating: {value: 8.5}, imdb_id: 'tt33764258'},
@@ -214,6 +215,85 @@ function mockJobStorageAndFetch(t) {
         return new Response('private response');
     });
 }
+
+test('task summaries survive noisy logs and replace only the retried task without leaking content', async t => {
+    mockJobStorageAndFetch(t);
+    const view = new Service();
+    view.requestInterval = 0;
+    let retry = false;
+    const sensitive = {title: 'private', id: 987654321, url: 'https://example.test/?ck=private'};
+    const reasons = ['doulistDirectory', 'doulistConflict', 'doulistUnavailable', 'doulistRedirect',
+        'doulistMarkup', 'doulistItemInvalid', 'doulistPagination', 'doulistCount'];
+    t.mock.method(Status.prototype, 'run', async function () {
+        this.stored = this.completion = this.total = 50;
+        this.report('statusWebSummary', {...sensitive, reposts: 3, illustrated: 6, skipped: 0});
+    });
+    t.mock.method(Doulist.prototype, 'run', async function () {
+        this.total = 320;
+        this.completion = retry ? 320 : 312;
+        this.logger.event('doulistOwned', {count: 120, total: 120});
+        this.logger.event('doulistFollowing', {count: 200, total: 200});
+        if (!retry) {
+            for (const code of reasons) {
+                this.logger.event(code, {...sensitive, page: 1, list: 5, count: 2, total: 4});
+                this.logger.event(code, {page: 3, list: 6});
+            }
+        }
+        for (let list = 1; list <= this.completion; list++) {
+            this.logger.event('doulistSaved', {...sensitive, list, page: 2, count: 5});
+        }
+        this.logger.event('doulistSummary', {...sensitive, completion: this.completion, total: this.total,
+            skipped: this.total - this.completion, stored: this.completion * 5});
+        if (!retry) throw new TaskError('部分豆列无法确认。', {code: 'doulistIncomplete', ...sensitive});
+    });
+    t.mock.method(Doumail.prototype, 'run', async function () {
+        this.total = this.completion = 260;
+        this.messages = 2000;
+        this.event('mailTotal');
+        // Also displace any failures that survived the first 200 routine lines.
+        for (let i = 0; i < 260; i++) this.event('mailWarning', sensitive);
+    });
+    await view.createJob(null, null, [{name: 'Status'}, {name: 'Doulist'}, {name: 'Doumail'}]);
+    await view.open();
+    const failed = await view.read();
+    assert.equal(failed.state, 'failed');
+    assert.equal(failed.diagnostics.length, 200);
+    assert(failed.diagnostics.every(entry => entry.task === 'doumail'));
+    // Chrome does not preserve object identity across serialization.
+    const entries = diagnosticEntries(JSON.parse(JSON.stringify(failed)));
+    assert.equal(entries.filter(e => e.code === 'taskCompleted').length, 2);
+    assert.equal(entries.find(e => e.code === 'statusWebSummary').illustrated, 6);
+    assert.equal(entries.find(e => e.code === 'doulistOwned').count, 120);
+    assert.equal(entries.find(e => e.code === 'doulistFollowing').count, 200);
+    assert.equal(entries.find(e => e.code === 'doulistSummary').stored, 1560);
+    assert.equal(entries.find(e => e.code === 'doulistIncomplete').completion, 312);
+    assert.equal(entries.find(e => e.code === 'mailTotal').messages, 2000);
+    for (const code of reasons) {
+        const events = entries.filter(e => e.code === code);
+        assert.equal(events.length, 1);
+        assert.equal(events[0].list, 5);
+        assert.equal(events[0].page, 1);
+        assert(isDiagnosticProblem(events[0]));
+    }
+    assert(!JSON.stringify(failed.summaries).includes('doulistSaved'));
+    assert.doesNotMatch(JSON.stringify(entries) + JSON.stringify(failed.summaries), /private|987654321|https?:/);
+
+    retry = true;
+    await view.resume(failed.id);
+    const done = await view.read();
+    const current = diagnosticEntries(JSON.parse(JSON.stringify(done)));
+    assert.equal(done.state, 'completed');
+    assert.equal(done.diagnostics.length, 200);
+    assert.equal(current.filter(e => e.code === 'taskCompleted').length, 3);
+    assert.equal(current.filter(e => e.code === 'doulistSummary').length, 1);
+    assert.equal(current.find(e => e.code === 'doulistSummary').stored, 1600);
+    assert(current.some(e => e.code === 'doulistSaved' && !isDiagnosticProblem(e)));
+    assert(!current.some(e => reasons.includes(e.code) || e.code === 'doulistIncomplete'));
+    assert.deepEqual(done.summaries.status, failed.summaries.status);
+    assert.deepEqual(done.summaries.doumail, failed.summaries.doumail);
+    assert.deepEqual(diagnosticEntries({diagnostics: done.diagnostics}), done.diagnostics);
+    assert.deepEqual(diagnosticEntries(), []);
+});
 
 test('default logs show progress per task, keep unknown totals safe and capture the last failed batch', async t => {
     mockJobStorageAndFetch(t);
@@ -445,7 +525,31 @@ function timeline(total, request) {
     return {task, rows, versions, events, db};
 }
 
-const statusItem = id => ({status: {id: String(id), text: 'private-text', author: {name: 'private-author'}}});
+const statusItem = id => ({status: {id: String(id), text: 'private-text', author: {name: 'private-author'},
+    create_time: '2026-06-01 09:00:00'}});
+
+test('a broadcast without a valid creation date needs repair even if counts match', async () => {
+    const post = statusItem(34);
+    post.status.create_time = '2026-02-30 04:00:00';
+    const {task, rows, versions} = timeline(1, () => Response.json({items: [post], has_more: false}));
+    let checked = false;
+    task.scanDesktop = async () => { checked = true; return true; };
+    await assert.rejects(task.run(), e => TaskError.diagnostic(e).code === 'statusIncomplete');
+    assert(checked);
+    assert.equal(rows.get(34).status.create_time, '');
+    assert.equal(versions.length, 0);
+});
+
+test('an API reshare can omit its own caption without losing the quoted post', async () => {
+    const post = statusItem(37);
+    delete post.status.text;
+    post.status.reshared_status = statusItem(36).status;
+    const {task, rows} = timeline(1, () => Response.json({items: [post], has_more: false}));
+    await task.run();
+    assert.equal(rows.size, 1);
+    assert.equal(rows.get(37).status.reshared_status.id, '36');
+    assert.equal(rows.get(37).status.text, '');
+});
 
 test('an empty timeline only completes on the first request when the profile agrees', async () => {
     let calls = 0;
@@ -479,8 +583,11 @@ test('a premature end flag still allows all unique broadcasts to be committed in
     assert.equal(task.stored, ids.length);
     assert.deepEqual([...rows.keys()], ids);
     assert.equal(versions.length, 1);
-    assert.equal(events.at(-1).count, 14);
-    assert.equal(events.at(-1).duplicates, 1);
+    const lastPage = events.findLast(entry => entry.code === 'statusPage');
+    assert.equal(lastPage.count, 14);
+    assert.equal(lastPage.duplicates, 1);
+    assert.equal(events.at(-1).code, 'statusWebSummary');
+    assert.equal(events.at(-1).skipped, 0);
     assert.doesNotMatch(JSON.stringify(events), /private|67000100|68000456|https?:/);
 });
 
@@ -527,6 +634,21 @@ test('an empty timeline with a positive profile count triggers recovery and cann
     assert.equal(versions.length, 0);
 });
 
+test('expanded broadcast text cannot replace a post with a different author', async () => {
+    const {task, rows, versions} = timeline(1, url => {
+        if (url.pathname.endsWith('/status/37')) {
+            return Response.json({id: '37', author: {id: '99', name: 'Other'}, text: 'full text'});
+        }
+        const truncated = statusItem(37);
+        truncated.status.text = 'a'.repeat(140) + '...';
+        return Response.json({items: [truncated], has_more: false});
+    });
+    task.scanDesktop = async () => false;
+    await assert.rejects(task.run(), e => TaskError.diagnostic(e).code === 'statusIncomplete');
+    assert.equal(rows.size, 0);
+    assert.equal(versions.length, 0);
+});
+
 test('only a committed page advances the saved count, including when fetching expanded text', async () => {
     const {task, versions, db} = timeline(2, url => {
         if (url.pathname.endsWith('/status/37')) return Response.json({id: '37', text: 'full text'});
@@ -541,6 +663,47 @@ test('only a committed page advances the saved count, including when fetching ex
     await assert.rejects(task.run(), e => TaskError.diagnostic(e).code === 'quota');
     assert.equal(task.completion, 0);
     assert.equal(versions.length, 0);
+});
+
+test('a direct broadcast detail refusal suspends additional detail requests for this run only', async () => {
+    let refused = true;
+    let details = 0;
+    const {task, events} = timeline(2, url => {
+        if (url.pathname.endsWith('/user_timeline/32')) {
+            const items = [37, 36].map(statusItem);
+            for (const item of items) item.status.text = 'x'.repeat(140) + '...';
+            return Response.json({items, has_more: false});
+        }
+        details++;
+        if (refused) return Response.json({code: 403, msg: 'private-denial'}, {status: 403});
+        return Response.json({id: url.pathname.split('/').pop(), text: 'full text'});
+    });
+    task.scanDesktop = async () => false;
+    await assert.rejects(task.run(), e => TaskError.diagnostic(e).code === 'statusIncomplete');
+    assert.equal(details, 1);
+    assert.equal(events.filter(e => e.code === 'statusDetailDeferred').length, 1);
+    assert.doesNotMatch(JSON.stringify(events), /private-|https?:/);
+    refused = false;
+    await task.run();
+    assert.equal(details, 3);
+    assert.equal(task.completion, 2);
+});
+
+test('a redirected, challenged or rate-limited detail response still stops a broadcast scan', async () => {
+    const redirected = new Response('', {status: 403});
+    Object.defineProperties(redirected, {url: {value: 'https://accounts.douban.com/login'}, redirected: {value: true}});
+    for (const response of [
+        redirected, new Response('', {status: 401}), new Response('', {status: 418}),
+        new Response('', {status: 403, headers: {'WWW-Authenticate': 'test'}}),
+        new Response('', {status: 403, headers: {'X-RateLimit-Remaining': '0'}}),
+        new Response('{"err":"\\u9a8c\\u8bc1\\u7801"}', {status: 403}),
+        Response.json({error: {code: 429}}, {status: 403}),
+        Response.json({code: 403, msg: 'login required'})
+    ]) {
+        const {task} = timeline(1, () => response);
+        await assert.rejects(task.api('37', {}, true), e => TaskError.diagnostic(e).code === 'login');
+        assert(!task.detailDeferred);
+    }
 });
 
 test('broadcast fetch stops on a login or rate limit response without trying other sources', async () => {

@@ -50,6 +50,18 @@
         #folder-backup a {
             text-decoration: underline;
         }
+        #folder-merge-counts {
+            margin: .75rem 0;
+            font-size: .875rem;
+            font-variant-numeric: tabular-nums;
+            overflow-wrap: anywhere;
+        }
+        #folder-merge-counts th, #folder-merge-counts td {
+            padding: .375rem .5rem;
+        }
+        #folder-merge-counts td, #folder-merge-counts th[scope="col"]:not(:first-child) {
+            text-align: right;
+        }
     </style>
 </head>
 
@@ -137,12 +149,13 @@
                 <p>重新安装后，请选择原来的备份文件夹。确认后才会恢复到空数据库。首次使用可直接新建任务。</p>
             </div>
             <div role="status">
-                <p id="folder-status">正在检查备份状态…</p>
+                <p id="folder-status" tabindex="-1">正在检查备份状态…</p>
                 <p id="folder-details" class="folder-help" hidden></p>
                 <p id="folder-feedback" class="has-text-weight-semibold" hidden></p>
             </div>
             <p class="folder-help" id="folder-privacy">备份包含全部账号的私密标记和豆邮，文件未加密。请选择不与他人共享的专用文件夹。</p>
-            <div class="folder-actions">
+            <div class="folder-actions" id="folder-actions">
+                <button class="button is-link" id="folder-merge" aria-controls="folder-merge-preview" hidden>合并备份</button>
                 <button class="button is-link" id="folder-connect" aria-describedby="folder-privacy">选择文件夹</button>
                 <button class="button is-link" id="folder-authorize" hidden>重新授权</button>
                 <button class="button is-link" id="folder-restore" hidden>恢复备份</button>
@@ -152,6 +165,31 @@
                 <button class="button" id="folder-import" hidden>从 ZIP 恢复</button>
                 <a href="options.html#service" id="folder-progress" hidden>查看任务进度</a>
             </div>
+            <section id="folder-merge-preview" class="notification is-light" aria-labelledby="folder-merge-title" hidden>
+                <h3 id="folder-merge-title" class="has-text-weight-semibold" tabindex="-1">合并预览</h3>
+                <p id="folder-merge-accounts"></p>
+                <table id="folder-merge-counts" class="table is-fullwidth" aria-label="合并前后记录数">
+                    <thead>
+                        <tr><th scope="col">记录数</th><th scope="col">全部记录</th><th scope="col">其中影音书游剧标记</th></tr>
+                    </thead>
+                    <tbody>
+                        <tr data-count="existing"><th scope="row">本机已有</th><td></td><td></td></tr>
+                        <tr data-count="added"><th scope="row">新增</th><td></td><td></td></tr>
+                        <tr data-count="conflicts"><th scope="row">版本冲突</th><td></td><td></td></tr>
+                        <tr data-count="updated"><th scope="row">其中更新本机内容</th><td></td><td></td></tr>
+                        <tr data-count="deleted"><th scope="row">删除</th><td>0</td><td>0</td></tr>
+                        <tr data-count="total" class="has-text-weight-semibold"><th scope="row">合并后共有</th><td></td><td></td></tr>
+                        <tr data-count="removedBySource"><th scope="row">其中来源已移除</th><td></td><td></td></tr>
+                    </tbody>
+                </table>
+                <p>同一条目的不同版本只算一条，另一版存入备份历史。优先保留资料完整的标记，再比较更新时间。无法判断新旧时以本机为准。来源已移除的记录也会保留。</p>
+                <p>统计只含内容记录。账号资料、任务进度和上传记录沿用本机数据。关注、被关注和黑名单沿用本机当前名单，缺少的联系人只补入历史。</p>
+                <p id="folder-merge-effect"></p>
+                <div class="folder-actions">
+                    <button class="button" id="folder-merge-cancel">取消</button>
+                    <button class="button is-link" id="folder-merge-confirm" aria-describedby="folder-merge-effect folder-privacy">确认合并并自动保存</button>
+                </div>
+            </section>
             <p id="backup-warning" class="notification is-warning is-light" role="alert" hidden>
                 尚未确认文件夹中有最新备份。更新或卸载扩展前，请先保存到文件夹，或下载数据库 ZIP 并确认文件已保存。
             </p>

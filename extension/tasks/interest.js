@@ -43,6 +43,8 @@ export default class Interest extends Task {
         const row = {id, subject, type, version, status: interest.status, interest};
         if (removed) row.removedBySource = true;
         if (previous) {
+            if (previous.mergeHistory) row.mergeHistory = previous.mergeHistory;
+            if (previous.recoveredFrom) row.recoveredFrom = previous.recoveredFrom;
             row.history = previous.history || {};
             if (previous.id !== id || !this.compareInterest(previous.interest, interest)) {
                 row.history[previous.version] = previous.interest;

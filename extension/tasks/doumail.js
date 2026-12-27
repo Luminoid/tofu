@@ -1,6 +1,8 @@
 'use strict';
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
+import {SYSTEM, readSystemPage, SystemMessages} from './systemMail.js';
+import {checkPage} from './profilePages.js';
 
 const INBOX = 'https://www.douban.com/doumail/';
 const HISTORY = 'https://www.douban.com/j/doumail/loadmore';
@@ -38,6 +40,7 @@ function participantLink(value) {
 // text or an arbitrary link. Only the number goes into the fixed history POST.
 function participantID(row) {
     const ids = new Set();
+    let system = false;
     function add(value) {
         const id = positiveID(value);
         if (id) ids.add(id);
@@ -45,14 +48,20 @@ function participantID(row) {
     function addLink(value) {
         const url = participantLink(value);
         if (!url) return;
+        if (url.origin + url.pathname.replace(/\/?$/, '/') === SYSTEM) {
+            system = true;
+            for (const value of url.searchParams.values()) add(value);
+            return;
+        }
         add(url.pathname.match(/^\/(?:people|user|doumail(?:\/chat)?)\/(\d+)\/?$/)?.[1]);
         if (/^\/doumail(?:\/(?:chat|write))?(?:\/\d+)?\/?$/.test(url.pathname)) {
             for (const value of url.searchParams.values()) add(value);
         }
     }
     const fields = row.querySelectorAll('.operations .report, .operations .post_link, .operations [data-target-id], ' +
-        '.operations [data-user-id], .operations input[name="target_id"], .pic, .pic a, .title .sender, .title .sender a, .title .url');
-    const sources = [row, ...fields].filter(node => !node.closest('.title p'));
+        '.operations [data-user-id], .operations input[name="target_id"], .pic, .pic a, .title .sender, .title .sender a, .title .url, ' +
+        '.title > a[href*="/doumail/system"], :scope > a[href*="/doumail/system"]');
+    const sources = [row, ...fields].filter(node => !node.closest('.title p, .title .abstract, .title .content'));
     for (const node of sources) {
         const data = node.dataset;
         if (node.matches('.operations .report, .operations .post_link')) add(data.id);
@@ -64,12 +73,15 @@ function participantID(row) {
         addLink(node.getAttribute('href'));
     }
     // Conflicting signals must never merge two people's histories.
+    // Zero is reserved for the explicit system route. A blank or invalid
+    // participant (including data-id="0" alone) never selects this thread.
+    if (system) return ids.size ? null : 0;
     return ids.size === 1 ? ids.values().next().value : null;
 }
 
 function readContact(row) {
     const id = participantID(row);
-    if (!id) return null;
+    if (id === null) return null;
     const operation = row.querySelector('.operations .report, .operations .post_link');
     const profile = row.querySelector('.pic a[href], .title .sender a[href]');
     const time = row.querySelector('.title .time')?.textContent.trim() || '';
@@ -77,14 +89,33 @@ function readContact(row) {
     return {
         id,
         contact: {
-            id, name: operation?.dataset.sname || portrait?.alt || profile?.textContent.trim() || '',
-            url: participantLink(operation?.dataset.slink || profile?.getAttribute('href'))?.href || null,
+            id, name: id === 0 ? '系统豆邮' : operation?.dataset.sname || portrait?.alt || profile?.textContent.trim() || '',
+            url: id === 0 ? SYSTEM : participantLink(operation?.dataset.slink || profile?.getAttribute('href'))?.href || null,
             avatar: link(portrait?.getAttribute('src'))
         },
         time, rank: Date.parse(time) || 0,
-        url: participantLink(row.querySelector('.title .url')?.getAttribute('href'))?.href || null,
+        url: id === 0 ? SYSTEM : participantLink(row.querySelector('.title .url')?.getAttribute('href'))?.href || null,
         abstract: row.querySelector('.title p')?.textContent.trim() || ''
     };
+}
+
+function systemContact() {
+    return {
+        id: 0, url: SYSTEM, time: '', rank: 0, abstract: '',
+        contact: {id: 0, name: '系统豆邮', url: SYSTEM, avatar: null}
+    };
+}
+
+// Some inbox layouts put system notifications in the navigation, outside
+// the conversation list. Ignore any links inside personal message previews.
+function systemShortcut(doc) {
+    for (const link of doc.querySelectorAll('a[href*="/doumail/system"]')) {
+        if (link.closest('.doumail-list li, .abstract, .content, .chat, blockquote, .comment')) continue;
+        const url = participantLink(link.getAttribute('href'));
+        if (url && url.origin + url.pathname.replace(/\/?$/, '/') === SYSTEM && !url.search) {
+            return systemContact();
+        }
+    }
 }
 
 function nextOffset(doc, start, size, page, hint) {
@@ -187,17 +218,17 @@ export default class Doumail extends Task {
         let warned = false;
         let stalled = 0;
         let lastUnreadable;
+        let shortcut;
         while (start !== null) {
             this.page++;
             const response = await this.request(INBOX + '?start=' + start);
             try {
                 const doc = this.parseHTML(await response.text(), INBOX);
-                if (doc.querySelector('input[type="password"], #captcha_image, #captcha_solution')) {
-                    throw new TaskError('请在豆瓣确认登录或完成验证后再继续。', {code: 'login'});
-                }
+                checkPage(doc, this.page);
                 const container = doc.querySelector('.doumail-list');
                 const list = container?.querySelector(':scope > ul');
                 const rows = list?.querySelectorAll(':scope > li') || [];
+                shortcut ||= systemShortcut(doc);
                 const region = list ?? container;
                 const blankList = region && !region.children.length && !region.textContent.trim();
                 const empty = /(?:没有|暂无|还没收到).{0,10}豆邮|豆邮(?:列表)?为空/.test(doc.querySelector('#content')?.textContent || '');
@@ -243,34 +274,89 @@ export default class Doumail extends Task {
                 throw TaskError.annotate(error, {...this.context(), stage: 'parse', status: response.status});
             }
         }
+        if (shortcut && !known.has(0)) {
+            contacts.push({contact: shortcut, page: 1});
+            this.discovered = contacts.length;
+        }
         this.total = contacts.length;
+        if (shortcut || known.has(0)) this.event('mailSystemFound');
         this.event('mailTotal');
         return contacts;
     }
 
-    async saveHistory(contact) {
+    // Some inboxes omit the system thread even though its own page still
+    // exists. Check that fixed URL only after finishing ordinary mail. A
+    // redirect or a generic chat widget is not evidence of a system thread.
+    async unlistedSystemPage() {
+        const response = await this.fetch(SYSTEM, {redirect: 'manual'});
+        if (response.type === 'opaqueredirect' || [404, 410].includes(response.status)) return null;
+        if (response.status !== 200) throw new TaskError('无法读取系统豆邮。', {
+            code: [401, 403, 418, 429].includes(response.status) ? 'login' : 'http',
+            status: response.status, stage: 'fetch'
+        });
+        const doc = this.parseHTML(await response.text(), SYSTEM);
+        checkPage(doc, 1);
+        if ((response.url && response.url !== SYSTEM) ||
+            (!doc.querySelector('.system-message, [data-target-id="0"], [data-target-id="system"], input[name=target_id][value="0"]') &&
+                !/系统(?:豆邮|通知|消息)/.test(doc.title + (doc.querySelector('#content h1')?.textContent || '')))) return null;
+        return doc;
+    }
+
+    async saveHistory(contact, firstPage) {
         const seen = new Set();
+        const system = contact.id === 0 ? new SystemMessages() : null;
+        let useWeb = !!system;
         let start = 0;
         let more = true;
         let date;
         this.batch = 0;
         while (more) {
             this.batch++;
-            const response = await this.request(HISTORY, {
+            let result;
+            if (useWeb) {
+                const url = new URL(SYSTEM);
+                if (start) url.searchParams.set('start', start);
+                const response = firstPage ? null : await this.request(url.href, {redirect: 'error'});
+                try {
+                    const doc = firstPage ?? this.parseHTML(await response.text(), url.href);
+                    firstPage = null;
+                    result = readSystemPage(doc, start, this.batch);
+                    useWeb = result.webNext;
+                    if (result.dynamic) result = null;
+                } catch (error) {
+                    throw TaskError.annotate(error, {...this.context(), stage: 'parse', status: response?.status || 200});
+                }
+            }
+            const response = result ? null : await this.request(HISTORY, {
                 method: 'POST',
+                redirect: 'error',
                 body: new URLSearchParams({start, target_id: contact.id, ck: this.session.cookies.ck})
             });
             const messages = [];
             let size = 0;
             try {
-                const result = readHistory(await response.json());
+                result ??= readHistory(await response.json());
+                if (system && !result.elements.length && !result.empty) {
+                    throw new TaskError('系统豆邮没有返回可核对的消息。', {code: 'mailEmpty'});
+                }
+                system?.occurrences.clear();
                 more = result.more;
                 for (const node of result.elements) {
                     if (node.classList.contains('split-line')) {
                         date = node.textContent.trim();
                         continue;
                     }
-                    const id = positiveID(node.getAttribute('data') ?? node.dataset.id);
+                    const id = positiveID(node.getAttribute('data') ?? node.dataset.id ?? node.dataset.mailId ??
+                        node.id.match(/^(?:doumail|mail|chat|message)[-_](\d+)$/)?.[1]);
+                    if (system) {
+                        const message = system.read(node, id, date);
+                        size++;
+                        if (!seen.has(message.key)) {
+                            seen.add(message.key);
+                            messages.push(message);
+                        }
+                        continue;
+                    }
                     if (!id) throw new TaskError('消息编号无效，无法完整保存。', {code: 'mailMessage'});
                     size++;
                     if (seen.has(id)) continue;
@@ -284,14 +370,32 @@ export default class Doumail extends Task {
                     throw new TaskError('消息页重复，已停止翻页。请稍后重试。', {code: 'mailRepeated'});
                 }
             } catch (error) {
-                throw TaskError.annotate(error, {...this.context(), stage: 'parse', status: response.status});
+                throw TaskError.annotate(error, {...this.context(), stage: 'parse', status: response?.status || 200});
             }
             // Every committed batch stays browsable if a later request fails.
             // Replaying a batch replaces its existing rows by message ID.
             const db = this.storage;
             try {
+                // A replay can resolve every key from memory. Complete this
+                // work before opening the transaction, then recheck ownership
+                // inside it with the same lookup used for personal messages.
+                if (system) await system.assignKeys(db, messages);
                 await db.transaction('rw', db.doumailContact, db.doumail, async () => {
-                    if (!start) await db.doumailContact.put(contact);
+                    if (messages.length) {
+                        const previous = await db.doumail.where(':id').anyOf(messages.map(message => message.id)).toArray();
+                        if (previous.some(row => row && row.contact !== contact.id)) {
+                            throw new TaskError('消息编号与其他会话冲突，已保留原记录。', {code: 'mailError'});
+                        }
+                        const history = new Map(previous.filter(row => row.mergeHistory).map(row => [row.id, row.mergeHistory]));
+                        for (const message of messages) {
+                            if (history.has(message.id)) message.mergeHistory = history.get(message.id);
+                        }
+                    }
+                    if (!start) {
+                        const prior = await db.doumailContact.get(contact.id);
+                        if (prior?.mergeHistory) contact.mergeHistory = prior.mergeHistory;
+                        await db.doumailContact.put(contact);
+                    }
                     if (messages.length) await db.doumail.bulkPut(messages);
                 });
             } catch (error) {
@@ -299,7 +403,7 @@ export default class Doumail extends Task {
             }
             this.messages += messages.length;
             this.event('mailBatch', {count: messages.length, duplicates: size - messages.length});
-            start += size;
+            start = result.next ?? start + size;
         }
         this.step();
         this.event('mailSaved', {count: seen.size});
@@ -314,20 +418,36 @@ export default class Doumail extends Task {
         let missing = 0;
         let consecutive = 0;
         let first;
-        for (const {contact, page} of contacts) {
+        if (contacts.length && !contacts.some(entry => entry.contact?.id === 0)) {
+            contacts.push({contact: systemContact(), page: 1, probe: true});
+        }
+        for (const {contact, page, probe} of contacts) {
+            if (probe && (failed || missing)) break;
             this.page = page;
+            this.batch = 0;
+            const firstPage = probe && await this.unlistedSystemPage();
+            if (probe && !firstPage) {
+                this.event('mailSystemMissing');
+                break;
+            }
             this.conversation++;
+            if (probe) {
+                this.total = this.discovered = this.conversation;
+                this.event('mailSystemFound');
+            }
             if (!contact) {
                 first ??= {stage: 'parse', page, conversation: this.conversation, status: 200};
                 missing++;
                 continue;
             }
             try {
-                await this.saveHistory(contact);
+                await this.saveHistory(contact, firstPage);
                 consecutive = 0;
             } catch (error) {
                 const details = TaskError.diagnostic(error);
-                if (!['mailError', 'mailDenied'].includes(details.code)) throw error;
+                const systemGap = contact.id === 0 && (['mailFormat', 'mailPagination', 'mailRepeated', 'mailEmpty', 'mailMessage'].includes(details.code)
+                    || (details.code === 'http' && [404, 410].includes(details.status)));
+                if (!systemGap && !['mailError', 'mailDenied'].includes(details.code)) throw error;
                 // One inaccessible thread should not hide the rest of the inbox.
                 // Stop consecutive errors to avoid repeatedly hitting a server limit.
                 this.event(details.code === 'mailDenied' ? 'mailDenied' : 'mailWarning', {status: details.status});

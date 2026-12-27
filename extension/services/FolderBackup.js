@@ -2,6 +2,7 @@ import Dexie from '../vendor/dexie.js';
 import Storage, {inspectBackupZip} from '../storage.js';
 import {ArchiveError, digest, findFile, matchesLibrary, publishArchive, readIndex, restoreArchive,
     summary, verifyArchive} from './FolderArchive.js';
+import {applyMerge, planMerge} from './FolderMerge.js';
 
 export const LIBRARY_LOCK = 'tofu.backup.runner';
 const LEGACY = 'tofu-db-backup.zip';
@@ -49,12 +50,12 @@ export function withLibraryLock(action) {
 // Called under LIBRARY_LOCK before deletion, and deliberately fails closed.
 export async function protectFolderBeforeDeletion() {
     const link = await connection();
-    if (link?.mode !== 'write') return;
+    if (!['write', 'merging'].includes(link?.mode)) return;
     if (link.revision || link.next) await connection({...link, mode: 'restore'});
     else await connection(null);
 }
 
-async function run(action, locked = false) {
+async function run(action, locked = false, reportError = true) {
     try {
         return locked ? await action() : await withLibraryLock(action);
     } catch (error) {
@@ -63,7 +64,7 @@ async function run(action, locked = false) {
         if (error instanceof ArchiveError) state = error.state;
         else if (['NotAllowedError', 'SecurityError'].includes(error?.name)) state = 'permission';
         else if (['NotFoundError', 'TypeMismatchError'].includes(error?.name)) state = 'invalid';
-        return notify({state});
+        return reportError ? notify({state}) : {state};
     }
 }
 
@@ -140,6 +141,69 @@ export function syncFolder() {
     return run(() => sync());
 }
 
+// Keep private rows and directory capabilities in this tab. The preview
+// contains only immutable counts and is single-use, even across retries.
+const previews = new WeakMap();
+
+export function previewFolderMerge(candidate) {
+    return run(async () => {
+        const prior = await connection();
+        const folder = candidate || prior?.folder;
+        if (!folder) return {state: 'off'};
+        if (!candidate && !['write', 'merging'].includes(prior.mode)) return {state: 'reselect'};
+        if (await folder.queryPermission(ACCESS) !== 'granted') return {state: 'permission'};
+        const index = await readIndex(folder);
+        if (!index) return {state: 'invalid'};
+        const ids = await localAccounts();
+        const {counts, changes, revision} = await planMerge(folder, index, ids);
+        Object.freeze(counts.marks);
+        const preview = Object.freeze(counts);
+        previews.set(preview, {prior, folder, index, ids, changes, revision});
+        return {state: 'preview', preview};
+    }, false, !candidate);
+}
+
+async function sameConnection(prior) {
+    const current = await connection();
+    if (!prior || !current) return prior === current;
+    return ['mode', 'revision', 'next', 'pending'].every(key => prior[key] === current[key]) &&
+        current.folder.isSameEntry(prior.folder);
+}
+
+export function mergeFolder(preview) {
+    return run(async () => {
+        const plan = previews.get(preview);
+        if (!plan) return {state: 'stale'};
+        previews.delete(preview);
+        const {prior, folder, index, ids, changes} = plan;
+        if (!await sameConnection(prior)) return {state: 'stale'};
+        if (await folder.queryPermission(ACCESS) !== 'granted') return {state: 'permission'};
+        const current = await localAccounts();
+        if (current.length !== ids.length || current.some((id, i) => id !== ids[i]) ||
+            (await readIndex(folder))?.revision !== index.revision) return {state: 'stale'};
+        await verifyArchive(folder, index);
+        if (!await matchesLibrary(plan, ids) ||
+            (await readIndex(folder))?.revision !== index.revision) return {state: 'stale'};
+
+        // Suspend automatic writes before the first local transaction. A
+        // stopped tab must never flush a partial merge to either destination.
+        if (changes.size) {
+            await connection({folder, mode: 'merging', revision: index.revision});
+            try {
+                await applyMerge(changes);
+            } catch {
+                return notify({state: 'interrupted', hasData: true});
+            }
+        }
+        try {
+            const result = await publish({folder, mode: 'write', revision: index.revision}, ids, index);
+            return {...result, merged: true};
+        } catch {
+            return notify({state: 'mergePending', merged: true, hasData: true});
+        }
+    }, false, false);
+}
+
 export function connectFolder(folder) {
     return run(async () => {
         if (await folder.queryPermission(ACCESS) !== 'granted') throw new ArchiveError('permission');
@@ -150,7 +214,10 @@ export function connectFolder(folder) {
         const zip = index ? null : await zipInfo(folder);
         if (index || zip) {
             if (ids.length) {
-                if (!index || !await matchesLibrary(index, ids)) throw new ArchiveError('conflict');
+                // This candidate has not replaced the active connection.
+                // Its state belongs only in the panel that chose it.
+                if (!index) return {state: 'zipOnly'};
+                if (!await matchesLibrary(index, ids)) return {state: 'conflict'};
                 await verifyArchive(folder, index);
                 await connection({folder, mode: 'write', revision: index.revision});
                 return report({state: 'current', index}, ids);
