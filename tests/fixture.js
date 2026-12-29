@@ -108,38 +108,34 @@ window.addEventListener('load', async () => {
             db.close();
             document.querySelector('input[value=Interest]').checked = true;
             document.querySelector('#task-modal .button.new').click();
-        } else {
-            const {default: FileSaver} = await import('/vendor/FileSaver.js');
-            FileSaver.saveAs = async (blob, filename) => {
-                if (filename !== 'douban-interests.json') throw new Error('Unexpected interest download name');
-                const json = await blob.text();
-                if (blob.type !== 'application/json' || json !== sessionStorage.getItem('scheduledSnapshot')) {
-                    throw new Error('Manual and scheduled JSON exports differ');
-                }
-                const items = JSON.parse(json);
-                if (items.length !== 1 || items[0].id !== '41' || items[0].description !== 'Updated') {
-                    throw new Error('Unexpected download');
-                }
-                trace('checking folder backup and recovery');
-                const {checkFolder} = await import('/folder.js');
-                await checkFolder();
-                trace('checking deletion, scheduling and migration isolation');
-                const {checkSafety} = await import('/safety.js');
-                await checkSafety();
-                trace('checking folder merge, conflicts and publication retry');
-                const {checkMerge} = await import('/merge.js');
-                await checkMerge();
-                await fetch('/success');
-            };
+        } else if (location.hash === '#exports') {
             const timer = setInterval(() => {
-                const button = document.querySelector('.export-interests');
-                if (button) {
-                    clearInterval(timer);
-                    if (!button.textContent.includes('导出标记 JSON')) return report('Unexpected interest export label');
-                    button.click();
+                const account = document.querySelector('.account');
+                if (!account) return;
+                clearInterval(timer);
+                const shortcut = account.querySelector('.export-data');
+                if (shortcut?.textContent !== '导出数据' || account.querySelector('.export-interests')) {
+                    return report('Expected a single export shortcut');
                 }
+                shortcut.click();
             }, 100);
+        } else {
+            trace('checking folder backup and recovery');
+            const {checkFolder} = await import('/folder.js');
+            await checkFolder();
+            trace('checking deletion, scheduling and migration isolation');
+            const {checkSafety} = await import('/safety.js');
+            await checkSafety();
+            trace('checking folder merge, conflicts and publication retry');
+            const {checkMerge} = await import('/merge.js');
+            await checkMerge();
+            await fetch('/success');
         }
+    } else if (location.pathname === '/explorer.html') {
+        trace('checking Excel and JSON exports');
+        const {checkExports} = await import('/exports.js');
+        await checkExports();
+        document.querySelector('nav a[href="backup.html"]').click();
     } else if (location.hash === '#service') {
         const {default: Service} = await import('/service.js');
         (await Service.getInstance()).requestInterval = 0; // All requests here are synthetic.
@@ -204,7 +200,7 @@ window.addEventListener('load', async () => {
             trace('checking partial backup and retry');
             const {checkCoverage} = await import('/coverage.js');
             await checkCoverage();
-            location.href = '/backup.html';
+            location.href = '/backup.html#exports';
         }, 100);
     }
 });

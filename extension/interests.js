@@ -1,6 +1,6 @@
 export const INTERESTS_FILENAME = 'douban-interests.json';
 
-// Both export paths write the same UTF-8 JSON array, one row per subject.
+// The scheduled snapshot is a flat UTF-8 JSON array, one row per subject.
 export function serializeInterests(rows) {
     return JSON.stringify(rows.map(exportInterest));
 }

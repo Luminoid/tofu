@@ -4,7 +4,7 @@
     "author": "豆坟",
     "version": "0.14.0",
     "version_name": "0.14.0",
-    "description": "备份豆瓣账号数据及图片，支持导出 Excel、备份数据库，以及导出和定时更新个人标记 JSON 文件。",
+    "description": "备份豆瓣账号数据及图片，按项目导出 Excel 表格或完整 JSON 记录，支持数据库备份和定时更新个人标记 JSON。",
     "manifest_version": 3,
     "icons": {
         "16": "images/icon-16x16.png",

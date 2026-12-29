@@ -2,6 +2,8 @@
 import TabPanel from './ui/tab.js';
 import Paginator from './ui/paginator.js';
 import Storage from './storage.js';
+import FileSaver from './vendor/FileSaver.js';
+import {currentContacts, exportJSON} from './services/DataExport.js';
 import Service from "./service.js";
 import {appendStatusImages, mediaURL, messageContent, webLink} from './ui/BackupContent.js';
 import {isPublic} from './tasks/migrate/outbound.js';
@@ -1403,67 +1405,87 @@ class Board extends Panel {
 }
 
 
-/**
- * Class ExporModal
- */
-class ExportModal {
-    constructor(selector) {
-        this.element = document.querySelector(selector);
+function initExportDialog() {
+    const dialog = document.querySelector('#export-modal');
+    const fields = dialog.querySelector('.modal-card-body');
+    const submit = dialog.querySelector('button[name="export"]');
+    const cancel = dialog.querySelectorAll('.cancel');
+    const all = dialog.querySelector('.select-all');
+    const choices = [...dialog.querySelectorAll('input[name="item"]')];
+    const selected = () => choices.filter(item => item.checked).map(item => item.value);
+    const format = () => dialog.querySelector('input[name="format"]:checked');
+    const help = dialog.querySelector('#export-help');
+    const userId = parseInt(location.search.slice(1), 10);
+
+    function update() {
+        const count = selected().length;
+        all.checked = count === choices.length;
+        all.indeterminate = count > 0 && !all.checked;
+        submit.disabled = !count;
+        const description = format().value === 'json'
+            ? '保留所选项目的全部字段，包括详细资料和已保存的历史版本。'
+            : '将常用字段按项目分表保存，方便查看和核对。';
+        if (help.textContent !== description) help.textContent = description;
     }
 
-    static init() {
-        let modal = new ExportModal('#export-modal');
-        ExportModal.instance = modal;
-        modal.element.querySelectorAll('.cancel').forEach(item => {
-            item.addEventListener('click', () => modal.close());
-        });
-        $('.button[name="export"]').click(() => modal.open());
-        modal.element.querySelector('.select-all').addEventListener('change', event => {
-            modal.element.querySelectorAll('input[name="item"]').forEach(item => {
-                item.checked = event.target.checked;
-            });
-        });
-        modal.element.querySelector('.button[name="export"]').addEventListener('click', async () => {
-            modal.close();
-            let checkedItems = modal.element.querySelectorAll('input[name="item"]:checked');
-            if (!checkedItems.length) return false;
-            let items = new Array(checkedItems.length);
-            for (let i = 0; i < checkedItems.length; i ++) {
-                items[i] = checkedItems[i].value;
+    function open() {
+        update();
+        dialog.showModal();
+        format().focus();
+    }
+
+    document.querySelector('nav [name="export"]').addEventListener('click', open);
+    cancel.forEach(button => button.addEventListener('click', () => dialog.close()));
+    dialog.addEventListener('cancel', event => {
+        if (fields.disabled) event.preventDefault();
+    });
+    fields.addEventListener('change', event => {
+        if (event.target === all) choices.forEach(item => { item.checked = all.checked; });
+        update();
+    });
+    submit.addEventListener('click', async () => {
+        const items = selected();
+        if (!items.length || fields.disabled) return;
+        const json = format().value === 'json';
+        if (json && !confirm(`要导出账号 ${userId} 的所选项目吗？JSON 文件未加密，可能包含私密内容和历史版本，请妥善保管。`)) return;
+
+        const storage = new Storage(userId);
+        fields.disabled = submit.disabled = true;
+        cancel.forEach(button => { button.disabled = true; });
+        submit.classList.add('is-loading');
+        try {
+            await storage.local.open();
+            if (json) {
+                const file = await exportJSON(storage.local, items);
+                if (!file) {
+                    alert('所选项目没有可导出的记录，请先备份或选择其他项目。');
+                    return;
+                }
+                FileSaver.saveAs(file, storage.local.name + '.json');
+            } else {
+                await new ExcelExporter().export(storage, items);
             }
-            let $loading = $(`\
-<div class="modal is-active">
-  <div class="modal-background"></div>
-  <div class="modal-content" style="width: 6rem;">
-    <a class="button is-loading is-fullwidth is-large">Loading</a>
-  </div>
-</div>`
-            );
-            $loading.appendTo(document.body);
-            let exporter = new Exporter();
-            await exporter.export(items);
-            exporter.save();
-            $loading.remove();
-        });
-        return modal;
-    }
+            dialog.close();
+        } catch {
+            alert('导出失败，请检查本地备份后重试。');
+        } finally {
+            storage.local.close();
+            fields.disabled = false;
+            cancel.forEach(button => { button.disabled = false; });
+            submit.classList.remove('is-loading');
+            update();
+        }
+    });
 
-    open() {
-        this.element.classList.add('is-active');
-    }
-
-    close() {
-        this.element.classList.remove('is-active');
+    // The shortcut on the account card opens the same dialog once.
+    if (new URLSearchParams(location.search).has('export')) {
+        history.replaceState(null, '', '?' + userId);
+        open();
     }
 }
 
-
-/**
- * Class Exporter
- */
-class Exporter {
+class ExcelExporter {
     constructor() {
-        this.userId = parseInt(location.search.substr(1));
         this.workbook = XLSX.utils.book_new();
     }
 
@@ -1632,12 +1654,8 @@ class Exporter {
     async exportFollowing(storage) {
         let data = [['用户名', '用户ID', '链接', '所在地', '备注']];
 
-        let versionInfo = await storage.local.table('version').get({
-            table: 'following',
-        });
-
-        if (versionInfo) {
-            let collection = storage.local.following.where({ version: versionInfo.version });
+        const collection = await currentContacts(storage.local, 'following');
+        if (collection) {
             await collection.each(row => {
                 let {
                     name,
@@ -1663,12 +1681,8 @@ class Exporter {
     async exportFollower(storage) {
         let data = [['用户名', '用户ID', '链接', '所在地']];
 
-        let versionInfo = await storage.local.table('version').get({
-            table: 'follower',
-        });
-
-        if (versionInfo) {
-            let collection = storage.local.follower.where({ version: versionInfo.version });
+        const collection = await currentContacts(storage.local, 'follower');
+        if (collection) {
             await collection.each(row => {
                 let {
                     name,
@@ -1691,12 +1705,8 @@ class Exporter {
     async exportBlacklist(storage) {
         let data = [['用户名', '用户ID', '链接']];
 
-        let versionInfo = await storage.local.table('version').get({
-            table: 'blacklist',
-        });
-
-        if (versionInfo) {
-            let collection = storage.local.blacklist.where({ version: versionInfo.version });
+        const collection = await currentContacts(storage.local, 'blacklist');
+        if (collection) {
             await collection.each(row => {
                 let {
                     name,
@@ -1814,9 +1824,7 @@ class Exporter {
         XLSX.utils.book_append_sheet(this.workbook, worksheet, '留言板');
     }
 
-    async export(items) {
-        let storage = new Storage(this.userId);
-        storage.local.open();
+    async export(storage, items) {
         for (let item of items) {
             switch (item) {
                 case 'Interest':
@@ -1857,12 +1865,7 @@ class Exporter {
                     break;
             }
         }
-        storage.local.close();
-    }
-
-    save() {
-        let filename = `豆伴(${this.userId}).xlsx`;
-        XLSX.writeFile(this.workbook, filename);
+        XLSX.writeFile(this.workbook, `豆伴(${storage.userId}).xlsx`);
     }
 }
 
@@ -1938,7 +1941,7 @@ class MigrateModal {
 let tab = TabPanel.render();
 tab.addEventListener('toggle', async event => await Panel.render(event.target.activeTab));
 Panel.render(tab.activeTab);
-ExportModal.init();
+initExportDialog();
 MigrateModal.init();
 
 document.querySelector('.button[name="upload"]').addEventListener('click', async () => {

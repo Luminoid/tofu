@@ -2,32 +2,33 @@
 import Storage from './storage.js';
 import FileSaver from './vendor/FileSaver.js';
 import Service from "./service.js";
-import {INTERESTS_FILENAME, serializeInterests} from './interests.js';
 import {libraryChanged, withLibraryLock} from './services/FolderBackup.js';
 import FolderPanel from './ui/FolderPanel.js';
 
 const ACCOUNT_TEMPLATE = `\
-<article class="media box account">
-  <figure class="media-left">
-    <p class="image is-64x64 avatar">
-      <img src="">
-    </p>
-  </figure>
-  <div class="media-content">
-    <div class="content">
-      <p>
-        <strong class="username"></strong>
-        <small class="user-symbol"></small><br>
-        <small><span class="reg-time"></span> 加入</small><br>
-        <small>备份数据更新于 <span class="backup-time"></span></small>
-        <br>
-      </p>
+<article class="box account">
+  <div class="columns is-vcentered">
+    <div class="column">
+      <a class="media has-text-grey-dark browse-account">
+        <figure class="media-left">
+          <span class="image is-64x64 avatar"><img alt=""></span>
+        </figure>
+        <div class="media-content">
+          <strong class="username"></strong>
+          <small class="user-symbol"></small><br>
+          <small><span class="reg-time"></span> 加入</small><br>
+          <small>备份数据更新于 <span class="backup-time"></span></small>
+        </div>
+      </a>
     </div>
-    <div class="columns user-data"></div>
-  </div>
-  <div class="media-right">
-    <button class="button is-link is-small export-interests">导出标记 JSON</button>
-    <button class="delete" title="删除备份数据"></button>
+    <div class="column is-narrow">
+      <div class="buttons is-right">
+        <a class="button is-link export-data"><span class="icon" aria-hidden="true"><i class="fas fa-file-export"></i></span><span>导出数据</span></a>
+        <button class="button is-white has-text-grey delete-backup" title="删除本地备份" aria-label="删除本地备份">
+          <span class="icon" aria-hidden="true"><i class="far fa-trash-alt"></i></span>
+        </button>
+      </div>
+    </div>
   </div>
 </article>`;
 
@@ -59,6 +60,10 @@ class AccountList {
                 $account.find('.user-symbol').text('@' + account.userSymbol);
                 $account.find('.reg-time').text(account.userInfo?.reg_time || '');
                 $account.find('.backup-time').text(new Date(account.updated).toLocaleString());
+                const url = 'explorer.html?' + account.userId;
+                $account.find('.browse-account').attr('href', url);
+                $account.find('.export-data').attr('href', url + '&export').attr('aria-label', '导出数据，' + account.username);
+                $account.find('.delete-backup').attr('aria-label', '删除本地备份，' + account.username);
                 $account.data('user-id', account.userId);
                 $account.appendTo($list);
             });
@@ -68,28 +73,8 @@ class AccountList {
     static render() {
         let list = new AccountList('#accounts');
         list.load();
-        $('#accounts').on('click', '.export-interests', async event => {
-            const button = event.currentTarget;
-            const userId = $(button).parents('.account').data('user-id');
-            const storage = new Storage(userId);
-            button.disabled = true;
-            try {
-                const rows = await storage.local.interest.toArray();
-                if (!rows.length) {
-                    alert('没有可导出的标记。请先备份「影/音/书/游/剧」。');
-                    return;
-                }
-                if (!confirm(`将导出此账号的 ${rows.length} 条本地标记，包括私密和历史保留条目。请妥善保管文件。`)) return;
-                const json = serializeInterests(rows);
-                FileSaver.saveAs(new Blob([json], {type: 'application/json'}), INTERESTS_FILENAME);
-            } catch (error) {
-                alert(error.message);
-            } finally {
-                storage.local.close();
-                button.disabled = false;
-            }
-        }).on('click', '.delete', async event => {
-            let $account = $(event.target).parents('.account');
+        $('#accounts').on('click', '.delete-backup', async event => {
+            let $account = $(event.currentTarget).parents('.account');
             let username = $account.find('.username').text();
             let userId = $account.data('user-id');
             if (!confirm(`删除「${username}」在浏览器中的数据并停止该账号的自动更新？原文件夹备份将保留并停止写入。要继续备份，请另选空文件夹。`)) return;
@@ -108,9 +93,6 @@ class AccountList {
             } finally {
                 button.disabled = false;
             }
-        }).on('click', '.account .media-left, .account .media-content', event => {
-            let userId = $(event.currentTarget).parents('.account').data('user-id');
-            location = 'explorer.html?' + userId;
         });
         return list;
     }
