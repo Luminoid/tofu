@@ -57,6 +57,17 @@ export async function checkSafety() {
 
         await service.save(job);
         differentOwner = false;
+        await storage.local.open();
+        const versions = storage.local.table('version');
+        const baseline = await versions.get('interest');
+        await versions.delete('interest');
+        await service.refreshRecent(job);
+        const missing = await service.read();
+        check(missing.state === 'failed' && missing.message.includes('完整备份') && !await versions.get('interest'),
+            'An incremental check must require an existing full backup');
+        await versions.put(baseline);
+        storage.local.close();
+        await service.save(job);
         check((await connectFolder(folder)).state === 'current', 'Failed to prepare a clean backup');
         const before = await manifest();
         check(await service.deleteBackup(42), 'Deletion did not finish');

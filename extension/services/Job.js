@@ -81,6 +81,9 @@ export default class Job {
                 if (!source || !(await indexedDB.databases()).some(db => db.name === storage.local.name)) {
                     throw new TaskError('未找到此账号的备份，请重新选择账号。');
                 }
+                if (job.incremental && (source.isOther || !(await storage.local.table('version').get('interest'))?.version)) {
+                    throw new TaskError('请先为当前登录账号完整备份一次「影/音/书/游/剧」。');
+                }
                 if (job.isOffline) targetUser = source.userInfo;
                 if (job.localUserId && !confirm(`将从本地账号 ${storage.userId} 迁移到当前登录的「${user.name}」(${userId})。这会在目标账号发布内容或更改关注和黑名单，无法自动撤销。确认迁移？`)) {
                     throw new TaskError('已取消迁移。');

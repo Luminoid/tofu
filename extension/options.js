@@ -381,6 +381,7 @@ export default class ServicePanel {
             this.renderWatch();
         });
         this.panel.querySelector('#watch').onclick = () => this.watch.start(this.job);
+        this.panel.querySelector('#refresh-recent').onclick = () => this.watch.refresh(this.job);
         this.panel.querySelector('#end-watch').onclick = () => {
             this.watch.stop();
             if (this.job?.incremental && this.job.state === 'running') {
@@ -415,13 +416,18 @@ export default class ServicePanel {
     }
 
     renderWatch() {
-        this.panel.querySelector('#watch').classList.toggle('is-hidden',
-            this.watch.active || !window.showSaveFilePicker || !InterestWatch.eligible(this.job));
+        const refresh = this.panel.querySelector('#refresh-recent');
+        refresh.classList.toggle('is-hidden', !!this.job && this.job.state !== 'completed');
+        refresh.disabled = this.watch.busy;
+        refresh.classList.toggle('is-loading', !!this.watch.busy);
+        const canExport = !this.watch.active && !this.watch.busy && window.showSaveFilePicker && InterestWatch.eligible(this.job);
+        this.panel.querySelector('#watch').classList.toggle('is-hidden', !canExport);
+        this.panel.querySelector('#watch-help').classList.toggle('is-hidden', !canExport);
         this.panel.querySelector('#end-watch').classList.toggle('is-hidden', !this.watch.active);
     }
 
     renderJob(job) {
-        if (this.watch.active && this.job?.id !== job?.id) this.watch.stop('新任务已开始，自动更新已停止。');
+        if (this.watch.active && this.job?.id !== job?.id) this.watch.stop('新任务已开始，自动导出已停止。');
         const reset = this.job?.id !== job?.id;
         if (reset) this.problemsOnly.checked = false;
         this.job = job;

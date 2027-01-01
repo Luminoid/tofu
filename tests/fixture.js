@@ -16,7 +16,7 @@ window.setTimeout = (callback, ms, ...args) => {
     return delay(callback, ms, ...args);
 };
 window.showSaveFilePicker = async options => {
-    if (options.suggestedName !== 'douban-interests.json' || options.types[0].description !== '豆瓣标记 JSON') {
+    if (options.suggestedName !== 'douban-interests.json' || options.types[0].description !== '豆瓣标记摘要（JSON）') {
         return report('Unexpected interest snapshot destination');
     }
     return {
@@ -146,21 +146,49 @@ window.addEventListener('load', async () => {
             clearInterval(timer);
             const watch = document.querySelector('#watch');
             if (watch.classList.contains('is-hidden')) return report('watch unavailable');
-            if (!watch.textContent.includes('自动更新标记 JSON')) return report('Unexpected interest watch label');
+            if (watch.textContent.trim() !== '自动导出标记') return report('Unexpected interest watch label');
+            const help = document.getElementById(watch.getAttribute('aria-describedby'));
+            if (!help || help.classList.contains('is-hidden') || !help.textContent.includes('JSON') || !help.textContent.includes('每 24 小时')) {
+                return report('Missing automatic export format or interval');
+            }
             const {checkAutomaticFolder} = await import('/auto-folder.js');
             await checkAutomaticFolder();
+            trace('checking refresh after a session restart without an export file');
+            const manual = document.querySelector('#refresh-recent');
+            const runRefresh = async () => {
+                if (!manual || manual.disabled || manual.classList.contains('is-hidden')) throw new Error('Recent marks button unavailable');
+                manual.click();
+                if (!manual.disabled) throw new Error('Duplicate refresh allowed');
+                for (let i = 0; i < 250 && manual.disabled; ++i) await new Promise(resolve => setTimeout(resolve, 20));
+                const job = await (await Service.getInstance()).read();
+                if (manual.disabled || !job?.incremental || job.state !== 'completed' || job.owner !== '42'
+                    || job.tasks.join() !== 'interest') throw new Error('Manual update failed');
+            };
+            await chrome.storage.session.remove('backupJob');
+            comment = 'Manual';
+            await runRefresh();
+            if (snapshot || refresh) return report('Manual update picked a file or scheduled a timer');
+            await checkAutomaticFolder(comment);
             trace('starting watch');
             const confirm = window.confirm;
             let prompt;
             window.confirm = message => { prompt = message; return true; };
             watch.click();
             window.confirm = confirm;
-            if (!prompt?.includes('每 24 小时')) return report('Missing daily interval in watch confirmation');
+            if (!prompt?.includes('每 24 小时') || !prompt.includes('私密标记') || !prompt.includes('覆盖')) {
+                return report('Missing interval, privacy or overwrite warning in watch confirmation');
+            }
             for (let i = 0; i < 100 && !refresh; ++i) await new Promise(resolve => setTimeout(resolve, 100));
             if (snapshot?.[0]?.id !== '41') return report('missing initial watch snapshot');
             if (!refresh || !document.querySelector('#watch-status').textContent.includes('每 24 小时')) {
                 return report('Missing daily refresh timer or status');
             }
+            trace('checking immediate refresh during an active schedule');
+            const initialTimer = refresh;
+            comment = 'Manual with watch';
+            await runRefresh();
+            if (snapshot?.[0]?.description !== comment || initialTimer === refresh) return report('Manual update ignored the active schedule');
+            await checkAutomaticFolder(comment);
             comment = 'Updated';
             trace('checking 24-hour refresh');
             const firstRefresh = refresh;
@@ -169,9 +197,14 @@ window.addEventListener('load', async () => {
             if (snapshot?.[0]?.description !== 'Updated') return report('missing refresh');
             if (!refresh) return report('Daily refresh did not reschedule');
             sessionStorage.setItem('scheduledSnapshot', JSON.stringify(snapshot));
-            await checkAutomaticFolder(true);
+            await checkAutomaticFolder(comment, true);
             trace('stopping watch');
-            document.querySelector('#end-watch').click();
+            const stop = document.querySelector('#end-watch');
+            if (stop.textContent.trim() !== '停止自动导出' || !help.classList.contains('is-hidden')) return report('Unexpected automatic export controls');
+            stop.click();
+            if (help.classList.contains('is-hidden') || !document.querySelector('#watch-status').textContent.includes('自动导出已停止')) {
+                return report('Missing stopped export status or help');
+            }
             const {default: Storage} = await import('/storage.js');
             const {unzipSync, strFromU8} = await import('/vendor/fflate.js');
             const files = unzipSync(await new Storage().dump(() => {}));

@@ -15,7 +15,7 @@ export default class Note extends Task {
             return;
         }
         let html = this.parseHTML(await response.text());
-        return html.querySelector('#link-report>.note').innerHTML;
+        return html.querySelector('#link-report .note')?.innerHTML.trim() || undefined;
     }
 
     async run() {
@@ -44,7 +44,7 @@ export default class Note extends Task {
                 if (row) {
                     let lastVersion = row.version;
                     row.version = version;
-                    if (!lastVersion || note.update_time != row.note.update_time || row.note.fulltext == undefined) {
+                    if (!lastVersion || note.update_time != row.note.update_time || !row.note.fulltext?.trim()) {
                         !row.history && (row.history = {});
                         row.history[lastVersion] = row.note;
                         note.fulltext = await this.fetchNote(note.url);

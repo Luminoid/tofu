@@ -4,6 +4,7 @@ import Paginator from './ui/paginator.js';
 import Storage from './storage.js';
 import FileSaver from './vendor/FileSaver.js';
 import {currentContacts, exportJSON} from './services/DataExport.js';
+import {subjectImage} from './interests.js';
 import Service from "./service.js";
 import {appendStatusImages, mediaURL, messageContent, webLink} from './ui/BackupContent.js';
 import {isPublic} from './tasks/migrate/outbound.js';
@@ -443,7 +444,8 @@ class Interest extends SegmentsPanel {
         for (let {interest, version, removedBySource} of collection) {
             let $interest = $(TEMPLATE_INTEREST);
             let subject = interest.subject;
-            $interest.find('.subject-cover img').attr('src', subject.pic?.normal || '');
+            const cover = subjectImage(subject);
+            if (cover) $interest.find('.subject-cover img').attr('src', cover);
             const title = subject.title || subject.id;
             $interest.find('.title').text(removedBySource ? `${title}（来源已移除）` : title);
             $interest.find('.subject-url').attr('href', subject.url);

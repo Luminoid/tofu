@@ -1,7 +1,7 @@
 'use strict';
 import Task from '../services/Task.js';
 import TaskError from '../services/TaskError.js';
-import {removedSubject, subjectID} from '../interests.js';
+import {removedSubject, subjectID, subjectImage} from '../interests.js';
 
 const PAGE_SIZE = 50;
 
@@ -33,7 +33,13 @@ export default class Interest extends Task {
             // A changed response format is not evidence that a subject disappeared.
             throw new TaskError('豆瓣返回了不完整的条目资料，请稍后重试。');
         }
+        const oldCover = subjectImage(previous?.interest?.subject);
+        const cover = subjectImage(interest.subject);
+        if (!cover && oldCover && !removed) {
+            interest = {...interest, subject: {...interest.subject, cover_url: oldCover}};
+        }
         if (this.incremental && previous?.id === id && this.compareInterest(previous.interest, interest)
+            && (!cover || cover === oldCover)
             && Boolean(previous.removedBySource) === removed
             && previous.interest.create_time === interest.create_time
             && previous.interest.subject?.title === interest.subject.title) {
@@ -75,7 +81,7 @@ export default class Interest extends Task {
             }
             if (start === 0) {
                 total = Number(page.total);
-                this.total += total;
+                if (!this.incremental) this.total += total;
             }
             if (page.interests.length === 0 && start < total) {
                 throw new TaskError('豆瓣返回了不完整的标记列表。');
@@ -113,6 +119,7 @@ export default class Interest extends Task {
         if (!this.incremental) await this.storage.table('version').put({
             table: 'interest', version: this.jobId, updated: Date.now()
         });
+        if (this.incremental) this.total = this.completion;
         this.complete();
     }
 

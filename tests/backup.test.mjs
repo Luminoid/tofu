@@ -55,6 +55,20 @@ test('a standalone JSON reader can parse a complete snapshot without account met
     assert.doesNotMatch(json, /private|cookies|history/);
 });
 
+test('game marks export only a sanitized Douban cover across alternate image shapes', () => {
+    const path = 'https://img3.doubanio.com/view/game/public/box.webp';
+    const url = path + '?ck=secret#private';
+    const cover = fields => exportInterest({type: 'game', interest: {...subject, subject: {...subject.subject, ...fields}}}).image;
+    for (const fields of [
+        {pic: {large: {url}}}, {pic: {normal: url}}, {pic: url}, {cover_url: url},
+        {cover: {medium: {url}}}, {image: {url}}, {icon: {small: url}},
+        {pic: {large: 'https://cdn.invalid/file', normal: url}}
+    ]) assert.equal(cover(fields), path);
+    for (const value of ['file:///tmp/p.jpg', 'https://douban.com.invalid/p', 'https://user@img.doubanio.com/p', 'private', 42]) {
+        assert.equal(cover({pic: value}), undefined);
+    }
+});
+
 test('profile redirect is accepted and login redirects fail without opening a page', async () => {
     const profile = {id: '42', name: 'Demo'};
     const calls = [];
@@ -779,6 +793,44 @@ test('privacy-only updates refresh stored metadata even when text and rating sta
         assert.equal(db.rows.get(456).interest[key], to);
         assert.equal(db.rows.get(456).history[1][key], from);
     }
+});
+
+test('recent marks pick up a new cover without losing it on a partial update', async () => {
+    const db = storage();
+    const task = new Interest();
+    task.init(async () => {}, {}, 1, {}, db, {id: 32}, false);
+    await task.processInterest(subject, 1, 'game');
+    task.incremental = true;
+    const path = 'https://img1.doubanio.com/view/game/box.jpg';
+    const mark = suffix => ({...subject, subject: {...subject.subject, cover: {url: path + suffix}}});
+    assert(await task.processInterest(mark('?ck=first'), 2, 'game'));
+    assert.equal(await task.processInterest(mark('?ck=second'), 3, 'game'), false);
+    assert.equal(await task.processInterest(subject, 4, 'game'), false);
+    assert(await task.processInterest({...subject, status: 'doing'}, 5, 'game'));
+    assert.equal(exportInterest(db.rows.get(456)).image, path);
+    assert.deepEqual(Object.keys(db.rows.get(456).history), ['2']);
+});
+
+test('manual refresh cannot replace a changed or unfinished job', async () => {
+    const service = new Service();
+    const current = {id: 'prior', owner: '42', state: 'completed', tasks: ['interest'], completed: ['interest']};
+    await service.save(current);
+    const runs = [];
+    service.execute = async job => runs.push(job);
+    await assert.rejects(service.refreshRecent(), /当前任务已变化/);
+    await assert.rejects(service.refreshRecent({...current, owner: '999'}), /当前任务已变化/);
+    for (const state of ['queued', 'running', 'interrupted', 'stopped', 'failed']) {
+        await service.save({...current, state});
+        await assert.rejects(service.refreshRecent(current), /当前任务已变化/);
+    }
+    await service.save(current);
+    await service.refreshRecent(current);
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].owner, current.owner);
+    assert.deepEqual(runs[0].tasks, ['interest']);
+    assert.equal(runs[0].incremental, true);
+    assert.notEqual(runs[0].id, current.id);
+    await session.remove('backupJob');
 });
 
 test('only the selected upload task can post to the cloud and image reads are anonymous', async t => {

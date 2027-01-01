@@ -216,8 +216,11 @@
             </div>
             <p class="job-message" role="status"></p>
             <div class="field">
-                <button class="button is-link is-hidden" id="watch">自动更新标记 JSON</button>
-                <button class="button is-hidden" id="end-watch">停止自动更新</button>
+                <button class="button is-link is-hidden" id="refresh-recent">刷新近期标记</button>
+                <button class="button is-link is-hidden" id="watch" aria-describedby="watch-help">自动导出标记</button>
+                <button class="button is-hidden" id="end-watch">停止自动导出</button>
+                <p class="help">首次备份影音书游剧后，可随时刷新近期标记，无需选择文件。已连接的备份文件夹会同步更新。</p>
+                <p class="help is-hidden" id="watch-help">开启自动导出后，豆伴会立即将标记摘要保存为 JSON 文件。保持本页打开，豆伴会每 24 小时检查一次，有变化时更新同一文件。</p>
                 <p id="watch-status" role="status"></p>
             </div>
             <p><a href="backup.html" target="_blank" rel="noopener">浏览备份</a></p>

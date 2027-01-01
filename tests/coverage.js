@@ -1,12 +1,35 @@
 // Real job runner, mocked requests. A retry should only revisit unresolved tasks.
 import Service from '/service.js';
 import Storage from '/storage.js';
+import Note from '/tasks/note.js';
 
 function check(ok, message) {
     if (!ok) throw new Error(message);
 }
 
+async function checkDiary() {
+    const task = new Note();
+    const note = {id: '18', title: 'Journal', update_time: '2026-08-02', url: 'https://www.douban.com/note/18/'};
+    let saved = {id: 18, version: 1, note: {...note, fulltext: ' '}};
+    const db = {
+        note: {get: async () => structuredClone(saved), put: async row => { saved = row; }},
+        table: () => ({put: async () => {}})
+    };
+    let body = '<p>Diary body</p>';
+    task.init(async url => url === note.url ? new Response('<div id="link-report"><article><div class="note">' +
+        body + '</div></article></div>') : Response.json({total: 1, notes: [note]}),
+    {}, 2, {cookies: {ck: 'fixture'}}, db, {id: 42, notes_count: 1}, false);
+    await task.run();
+    check(saved.note.fulltext === body, 'Empty cached diary was not repaired');
+    note.update_time = '2026-08-03';
+    body = ' ';
+    let failed = false;
+    try { await task.run(); } catch (error) { failed = error.message.includes('日记正文'); }
+    check(failed && saved.note.fulltext === '<p>Diary body</p>', 'A blank response overwrote the saved diary');
+}
+
 export async function checkCoverage() {
+    await checkDiary();
     const service = await Service.getInstance();
     const previous = window.fetch;
     const {requestInterval} = service;

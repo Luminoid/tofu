@@ -3,6 +3,7 @@ import {INTERESTS_FILENAME, serializeInterests} from '../interests.js';
 
 const REFRESH_INTERVAL_HOURS = 24;
 const REFRESH_INTERVAL_MS = REFRESH_INTERVAL_HOURS * 60 * 60 * 1000;
+const WATCH_LOCK = 'tofu.interests.watch';
 
 export async function exportSnapshot(owner, file, isActive) {
     const storage = new Storage(Number(owner));
@@ -47,35 +48,67 @@ export default class InterestWatch {
             && job.completed.includes('interest');
     }
 
+    async refresh(job) {
+        if (this.busy || (job && job.state !== 'completed')) return;
+        // An active watch owns the file handle and will reset its timer.
+        if (this.active) return this.update(false);
+        this.busy = true;
+        this.show('正在检查近期标记…');
+        let message = '';
+        try {
+            await navigator.locks.request(WATCH_LOCK, {ifAvailable: true}, async lock => {
+                if (!lock) {
+                    message = '请在已开启自动导出的服务页刷新标记。';
+                    return;
+                }
+                await this.service.refreshRecent(job);
+            });
+        } catch {
+            message = '暂时无法刷新，请检查当前任务和备份状态。';
+        } finally {
+            this.busy = false;
+            this.show(message);
+        }
+    }
+
     async start(job) {
-        if (this.active || !InterestWatch.eligible(job)) return;
-        if (!confirm(`是否允许在本页打开期间每 ${REFRESH_INTERVAL_HOURS} 小时检查一次账号 ${job.owner} 的影、音、书、游、剧标记？将立即写入所选 JSON 文件，并在有变动时覆盖它。包括私密标记和历史保留条目，请选择专用文件。关闭本页或遇到错误时停止。`)) return;
+        if (this.active || this.busy || !InterestWatch.eligible(job)) return;
+        if (!confirm(`要为账号 ${job.owner} 开启自动导出吗？
+
+豆伴会立即将影、音、书、游、剧的标记摘要写入所选 JSON 文件，覆盖原有内容。导出内容包括私密标记和历史保留条目，请选择专用文件。
+
+豆伴会每 ${REFRESH_INTERVAL_HOURS} 小时检查一次近期标记，有变化时更新同一文件。关闭本页或遇到错误时，自动导出会停止。`)) return;
         try {
             const file = await window.showSaveFilePicker({
                 suggestedName: INTERESTS_FILENAME,
-                types: [{description: '豆瓣标记 JSON', accept: {'application/json': ['.json']}}]
+                types: [{description: '豆瓣标记摘要（JSON）', accept: {'application/json': ['.json']}}]
             });
-            await navigator.locks.request('tofu.interests.watch', {ifAvailable: true}, async lock => {
+            await navigator.locks.request(WATCH_LOCK, {ifAvailable: true}, async lock => {
                 if (!lock) {
-                    this.show('其他页面已开启自动更新。');
+                    this.show('其他页面已开启自动导出。');
                     return;
                 }
                 const {promise, resolve} = Promise.withResolvers();
                 this.finish = resolve;
                 this.active = true;
                 const update = async first => {
-                    if (!this.active) return;
+                    if (this.update !== update || this.busy) return;
+                    clearTimeout(this.timer);
+                    this.busy = true;
+                    this.show(first ? '正在导出标记摘要…' : '正在检查近期标记…');
                     try {
                         const changed = await this.service.refresh(job, {
-                            initial: first, write: () => exportSnapshot(job.owner, file, () => this.active)
+                            initial: first, write: () => exportSnapshot(job.owner, file, () => this.update === update)
                         });
-                        if (!this.active) return;
-                        this.show(`${changed ? '已写入' : '无变化'} · ${new Date().toLocaleString()} · 每 ${REFRESH_INTERVAL_HOURS} 小时检查一次，请保持此页打开。`);
+                        if (this.update !== update) return;
+                        this.busy = false;
+                        this.show(`${changed ? '已更新 JSON 文件' : '标记无变化'} · ${new Date().toLocaleString()} · 每 ${REFRESH_INTERVAL_HOURS} 小时检查一次，请保持本页打开。`);
                         this.timer = setTimeout(() => update(false), REFRESH_INTERVAL_MS);
                     } catch {
-                        this.stop('更新失败或账号、任务已变化，自动更新已停止。请检查服务状态与文件权限。');
+                        if (this.update === update) this.stop('自动导出已停止。请检查登录账号、任务状态和文件权限。');
                     }
                 };
+                this.update = update;
                 await update(true);
                 await promise;
             });
@@ -84,8 +117,10 @@ export default class InterestWatch {
         }
     }
 
-    stop(message = '自动更新已停止。') {
+    stop(message = '自动导出已停止。') {
         this.active = false;
+        this.busy = false;
+        this.update = undefined;
         clearTimeout(this.timer);
         this.finish?.();
         this.show(message);

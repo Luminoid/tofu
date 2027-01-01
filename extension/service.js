@@ -292,12 +292,29 @@ export default class Service extends EventTarget {
     }
 
     reportFolder(job, result) {
+        if (job.incremental) job.folderState = result.state;
         if (result.state === 'off') return;
         if (result.state === 'current') {
             recordDiagnostic(job, {code: 'folderSaved', written: result.written, reused: result.reused});
         } else {
             recordDiagnostic(job, {code: result.state === 'permission' ? 'folderPermission' : 'folderFailure'});
         }
+    }
+
+    // The service session may already have expired. The runner checks the
+    // logged-in account and its existing full backup before writing anything.
+    async refreshRecent(previous) {
+        await withLibraryLock(async () => {
+            const current = await this.read();
+            if (current?.id !== previous?.id || current?.owner !== previous?.owner || (current && current.state !== 'completed')) {
+                throw new TaskError('当前任务已变化。');
+            }
+            const job = {
+                id: crypto.randomUUID(), owner: current?.owner, tasks: ['interest'],
+                incremental: true, progress: [], completed: []
+            };
+            await this.execute(job);
+        });
     }
 
     // Validate after the picker returns. Keep the runner lock through the
@@ -362,6 +379,11 @@ export default class Service extends EventTarget {
                 job.state = 'completed';
                 job.message = job.tasks.some(name => name === 'files' || name.startsWith('migrate/'))
                     ? '任务完成。请核对成功和跳过的项目数量。' : '任务完成。请到「浏览备份」选择账号并导出。';
+                if (job.incremental) {
+                    job.message = '已检查近期标记。';
+                    if (job.folderState === 'current') job.message += '文件夹备份已更新。';
+                    else if (job.folderState !== 'off') job.message += '文件夹尚未更新，请到「浏览备份」检查连接。';
+                }
                 if (job.progress?.[job.tasks.indexOf('status')]?.skipped) {
                     job.message += ' 广播有 1 条待核对，可新建广播任务补查。';
                 }

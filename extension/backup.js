@@ -77,7 +77,7 @@ class AccountList {
             let $account = $(event.currentTarget).parents('.account');
             let username = $account.find('.username').text();
             let userId = $account.data('user-id');
-            if (!confirm(`删除「${username}」在浏览器中的数据并停止该账号的自动更新？原文件夹备份将保留并停止写入。要继续备份，请另选空文件夹。`)) return;
+            if (!confirm(`要删除「${username}」在浏览器中的数据吗？豆伴会停止为该账号自动导出标记。原文件夹备份将保留并停止写入。要继续备份，请另选空文件夹。`)) return;
             const button = event.currentTarget;
             button.disabled = true;
             try {

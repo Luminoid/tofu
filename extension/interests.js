@@ -1,3 +1,5 @@
+import {mediaURL} from './ui/BackupContent.js';
+
 export const INTERESTS_FILENAME = 'douban-interests.json';
 
 // The scheduled snapshot is a flat UTF-8 JSON array, one row per subject.
@@ -24,6 +26,22 @@ function subjectURL(type, id) {
 export function subjectID(item) {
     const value = item?.subject;
     return (typeof value === 'object' ? value?.id : value) ?? item?.subject_id;
+}
+
+// Some subjects use a direct cover instead of a size dictionary. Only
+// publish Douban image URLs, never tracking parameters or file references.
+export function subjectImage(subject) {
+    if (!subject) return;
+    for (const field of ['pic', 'cover_url', 'cover', 'image', 'icon']) {
+        const image = subject[field];
+        if (!image) continue;
+        for (const size of [image.large, image.normal, image.medium, image.small, image]) {
+            const value = typeof size === 'string' ? size : size?.url;
+            if (typeof value !== 'string' || !/^(https?:)?\/\//i.test(value.trim())) continue;
+            const url = mediaURL(value);
+            if (url) return url;
+        }
+    }
 }
 
 export function removedSubject(item, id) {
@@ -54,6 +72,8 @@ export function exportInterest(row) {
         tags: Array.isArray(item?.tags) ? item.tags.filter(tag => typeof tag === 'string') : []
     };
     if (row.removedBySource || removedSubject(item, id)) result.removedBySource = true;
+    const image = subjectImage(subject);
+    if (image) result.image = image;
     const imdbID = subject?.imdb_id || subject?.imdb;
     if (row.type === 'movie' && /^tt\d+$/.test(imdbID)) result.imdbID = imdbID;
     return result;
